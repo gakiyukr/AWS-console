@@ -59,12 +59,18 @@ export async function resolveOciAccount(env, rawAccountId, options = {}) {
   }
 
   const credentials = await decryptOciCredentials(account, env.CREDENTIAL_ENCRYPTION_KEY);
+  // 代理綁定後必須可用：載入／解密失敗直接報錯，不靜默回退直連
+  //（回退會讓請求改從 Worker 出口 IP 發出，違背綁定代理的意圖）。
   let proxy = null;
   if (account.proxyId && env.DB) {
     try {
       proxy = await getProxyWithDecryptedPassword(env.DB, account.proxyId, env.CREDENTIAL_ENCRYPTION_KEY);
     } catch (e) {
       console.error("載入 OCI 帳號代理失敗:", e);
+      throw new OciAccountConfigurationError(
+        "此帳號綁定的出口代理無法載入（可能已被刪除或金鑰無法解密），請到「設定 → 出口代理池」檢查或解除綁定。",
+        503,
+      );
     }
   }
 

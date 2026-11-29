@@ -9,10 +9,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  Settings2,
-  ShieldCheck,
   Tag,
-  Terminal,
 } from "lucide-react";
 import Link from "next/link";
 import { toast } from "@heroui/react/toast";
@@ -698,13 +695,19 @@ export default function InstancesPage() {
                             const running = row.lifecycleState === "RUNNING";
                             return (
                               <Table.Row id={row.id} key={row.id}>
-                                <Table.Cell>
+                                <Table.Cell className="overflow-hidden">
                                   <div className="flex min-w-0 items-center gap-1.5">
                                     <div className="min-w-0 flex-1">
                                       <div className="flex min-w-0 items-center gap-1.5">
-                                        <span className="min-w-0 flex-1 truncate font-medium" title={row.alias || row.displayName || "（未命名）"}>
+                                        {/* 點名稱即複製（與公網 IP 一致的互動） */}
+                                        <button
+                                          type="button"
+                                          className="min-w-0 flex-1 truncate text-left font-medium hover:text-[var(--accent)]"
+                                          title={`點擊複製：${row.alias || row.displayName || "（未命名）"}`}
+                                          onClick={() => copyText(row.alias || row.displayName || "")}
+                                        >
                                           {row.alias || row.displayName || "（未命名）"}
-                                        </span>
+                                        </button>
                                         {row.alias ? (
                                           <span className="shrink-0 truncate rounded bg-default px-1.5 py-0.5 text-[10px] text-muted" title={row.displayName}>
                                             {row.displayName}
@@ -727,21 +730,21 @@ export default function InstancesPage() {
                                     </button>
                                   </div>
                                 </Table.Cell>
-                                <Table.Cell>
+                                <Table.Cell className="overflow-hidden">
                                   <button
                                     type="button"
-                                    title={row.id}
-                                    className="flex min-w-0 items-center gap-1 font-mono text-xs text-muted hover:text-foreground"
+                                    title={`點擊複製：${row.id}`}
+                                    className="flex w-full min-w-0 items-center gap-1 font-mono text-xs text-muted hover:text-foreground"
                                     onClick={() => copyText(row.id)}
                                   >
-                                    <span className="min-w-0 truncate">{truncateOcid(row.id)}</span>
+                                    <span className="min-w-0 flex-1 truncate">{truncateOcid(row.id, 24, 0)}</span>
                                     <Copy aria-hidden size={12} className="shrink-0" />
                                   </button>
                                 </Table.Cell>
-                                <Table.Cell>
+                                <Table.Cell className="overflow-hidden">
                                   <span className="block max-w-full truncate text-xs" title={row.shape || undefined}>{row.shape || "—"}</span>
                                 </Table.Cell>
-                                <Table.Cell>
+                                <Table.Cell className="overflow-hidden">
                                   <div className="min-w-0">
                                     <span className="block max-w-full truncate text-xs" title={row.availabilityDomain || undefined}>
                                       {row.availabilityDomain || "—"}
@@ -763,7 +766,7 @@ export default function InstancesPage() {
                                   {row.publicIp ? (
                                     <button
                                       type="button"
-                                      title="點擊複製"
+                                      title={`點擊複製：${row.publicIp}`}
                                       className="block max-w-full truncate font-mono text-xs text-muted hover:text-foreground"
                                       onClick={() => copyText(row.publicIp!)}
                                     >
@@ -774,9 +777,18 @@ export default function InstancesPage() {
                                   )}
                                 </Table.Cell>
                                 <Table.Cell className="overflow-hidden">
-                                  <span className="block max-w-full truncate font-mono text-xs" title={row.ipv6Address || undefined}>
-                                    {row.ipv6Address || "—"}
-                                  </span>
+                                  {row.ipv6Address ? (
+                                    <button
+                                      type="button"
+                                      title={`點擊複製：${row.ipv6Address}`}
+                                      className="block max-w-full truncate font-mono text-xs text-muted hover:text-foreground"
+                                      onClick={() => copyText(row.ipv6Address!)}
+                                    >
+                                      {row.ipv6Address}
+                                    </button>
+                                  ) : (
+                                    <span className="text-muted">—</span>
+                                  )}
                                 </Table.Cell>
                                 <Table.Cell className="overflow-hidden">
                                   {/* 操作按鈕樣式與 AWS 機器表一致：文字按鈕、
@@ -839,30 +851,27 @@ export default function InstancesPage() {
                                     )}
                                     <Button
                                       size="sm"
-                                      variant="ghost"
-                                      aria-label="開防火牆"
+                                      variant="secondary"
                                       isDisabled={busy}
                                       onPress={() => setOperation({ kind: "firewall", instance: row })}
                                     >
-                                      <ShieldCheck aria-hidden size={14} />
+                                      開防火牆
                                     </Button>
                                     <Button
                                       size="sm"
-                                      variant="ghost"
-                                      aria-label="清理主機防火牆 (iptables)"
+                                      variant="secondary"
                                       isDisabled={busy || !running}
                                       onPress={() => setOperation({ kind: "host-firewall", instance: row })}
                                     >
-                                      <Terminal aria-hidden size={14} />
+                                      主機防火牆
                                     </Button>
                                     <Button
                                       size="sm"
-                                      variant="ghost"
-                                      aria-label="更多設定"
+                                      variant="secondary"
                                       isDisabled={busy || row.lifecycleState === "TERMINATED" || row.lifecycleState === "TERMINATING"}
                                       onPress={() => openSettings(row)}
                                     >
-                                      <Settings2 aria-hidden size={14} />
+                                      設定
                                     </Button>
                                     <Button
                                       size="sm"

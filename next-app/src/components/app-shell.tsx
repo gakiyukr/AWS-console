@@ -3,6 +3,8 @@
 import { Button } from "@heroui/react/button";
 import {
   Activity,
+  ChevronDown,
+  Cloud,
   CloudCog,
   Cpu,
   Globe2,
@@ -23,25 +25,65 @@ import { readJson } from "@/lib/api-client";
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 
-const navigation = [
-  { href: "/", label: "總覽", icon: LayoutDashboard },
-  { href: "/ec2", label: "AWS EC2", icon: Server },
-  { href: "/lightsail", label: "AWS Lightsail", icon: Zap },
-  { href: "/instances", label: "OCI 執行個體", icon: Cpu },
-  { href: "/network", label: "OCI 網路", icon: Network },
-  { href: "/tenant", label: "OCI 租戶", icon: Users },
-  { href: "/observability", label: "OCI 監控", icon: Activity },
-  { href: "/reserved-ips", label: "OCI 保留 IP", icon: Globe2 },
-  { href: "/logs", label: "操作日誌", icon: ScrollText },
-  { href: "/accounts", label: "帳號管理", icon: KeyRound },
-  { href: "/share", label: "分享連結", icon: Share2 },
-  { href: "/settings", label: "設定", icon: Settings },
+interface NavItem {
+  href: string
+  label: string
+  icon: typeof Cloud
+}
+
+interface NavGroup {
+  id: string
+  label: string
+  items: NavItem[]
+}
+
+/** 二級導覽：依雲平台分組；總覽跨雲，維持獨立入口。 */
+const NAV_GROUPS: NavGroup[] = [
+  {
+    id: "aws",
+    label: "AWS",
+    items: [
+      { href: "/ec2", label: "EC2", icon: Server },
+      { href: "/lightsail", label: "Lightsail", icon: Zap },
+    ],
+  },
+  {
+    id: "oracle",
+    label: "Oracle Cloud",
+    items: [
+      { href: "/instances", label: "執行個體", icon: Cpu },
+      { href: "/network", label: "虛擬網路", icon: Network },
+      { href: "/tenant", label: "租戶與 IAM", icon: Users },
+      { href: "/observability", label: "監控與成本", icon: Activity },
+      { href: "/reserved-ips", label: "保留 IP", icon: Globe2 },
+    ],
+  },
+  {
+    id: "admin",
+    label: "管理",
+    items: [
+      { href: "/logs", label: "操作日誌", icon: ScrollText },
+      { href: "/accounts", label: "帳號管理", icon: KeyRound },
+      { href: "/share", label: "分享連結", icon: Share2 },
+      { href: "/settings", label: "設定", icon: Settings },
+    ],
+  },
 ];
+
+function isCurrentPath(pathname: string, href: string): boolean {
+  return href === "/" ? pathname === href : pathname.startsWith(href);
+}
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   // 側欄使用者資訊：查詢 /api/session 帶出登入 email；未登入時顯示佔位
   const [userEmail, setUserEmail] = useState<string | null>(null);
+  // 二級選單展開狀態：預設全開，可個別收起（純前端，不持久化）
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    aws: true,
+    oracle: true,
+    admin: true,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -62,6 +104,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     };
   }, []);
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  function toggleGroup(id: string) {
+    setOpenGroups(previous => ({ ...previous, [id]: !(previous[id] ?? true) }));
+  }
 
   return (
     <div className="min-h-screen bg-background">
@@ -99,23 +145,66 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <nav aria-label="主要導覽" className="flex-1 space-y-1 overflow-y-auto p-3">
-          {navigation.map(({ href, label, icon: Icon }) => {
-            const active = href === "/" ? pathname === href : pathname.startsWith(href);
+          <Link
+            href="/"
+            aria-current={pathname === "/" ? "page" : undefined}
+            className={`flex h-10 items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors ${
+              pathname === "/"
+                ? "bg-accent-soft text-accent-soft-foreground"
+                : "text-muted hover:bg-default hover:text-foreground"
+            }`}
+            onClick={() => setMobileOpen(false)}
+          >
+            <LayoutDashboard aria-hidden="true" size={18} />
+            總覽
+          </Link>
+
+          {NAV_GROUPS.map(group => {
+            const groupActive = group.items.some(item => isCurrentPath(pathname, item.href));
+            const open = openGroups[group.id] ?? true;
             return (
-              <Link
-                key={href}
-                href={href}
-                aria-current={active ? "page" : undefined}
-                className={`flex h-10 items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors ${
-                  active
-                    ? "bg-accent-soft text-accent-soft-foreground"
-                    : "text-muted hover:bg-default hover:text-foreground"
-                }`}
-                onClick={() => setMobileOpen(false)}
-              >
-                <Icon aria-hidden="true" size={18} />
-                {label}
-              </Link>
+              <div key={group.id} className="pt-1">
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  aria-controls={`nav-group-${group.id}`}
+                  className={`flex h-9 w-full items-center gap-2 rounded-lg px-3 text-xs font-semibold uppercase tracking-wider transition-colors hover:bg-default ${
+                    groupActive ? "text-foreground" : "text-muted"
+                  }`}
+                  onClick={() => toggleGroup(group.id)}
+                >
+                  <span className="flex-1 text-left">{group.label}</span>
+                  <ChevronDown
+                    aria-hidden="true"
+                    size={14}
+                    className={`transition-transform ${open ? "rotate-180" : ""}`}
+                  />
+                </button>
+
+                {open ? (
+                  <div id={`nav-group-${group.id}`} className="mt-1 space-y-1 border-l border-divider pl-3 ml-3">
+                    {group.items.map(({ href, label, icon: Icon }) => {
+                      const active = isCurrentPath(pathname, href);
+                      return (
+                        <Link
+                          key={href}
+                          href={href}
+                          aria-current={active ? "page" : undefined}
+                          className={`flex h-9 items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors ${
+                            active
+                              ? "bg-accent-soft text-accent-soft-foreground"
+                              : "text-muted hover:bg-default hover:text-foreground"
+                          }`}
+                          onClick={() => setMobileOpen(false)}
+                        >
+                          <Icon aria-hidden="true" size={16} />
+                          {label}
+                        </Link>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
             );
           })}
         </nav>

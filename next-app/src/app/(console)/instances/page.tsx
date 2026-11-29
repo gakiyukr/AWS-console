@@ -520,16 +520,16 @@ export default function InstancesPage() {
                   <NoSsr>
                   <Table.Root>
                     <Table.ScrollContainer>
-                      <Table.Content aria-label="執行個體清單">
+                      <Table.Content aria-label="執行個體清單" className="min-w-[1500px] table-fixed">
                         <Table.Header>
-                          <Table.Column isRowHeader>名稱</Table.Column>
-                          <Table.Column>OCID</Table.Column>
-                          <Table.Column>Shape</Table.Column>
-                          <Table.Column>AD</Table.Column>
-                          <Table.Column>狀態</Table.Column>
-                          <Table.Column>公網 IP</Table.Column>
-                          <Table.Column>IPv6</Table.Column>
-                          <Table.Column>操作</Table.Column>
+                          <Table.Column isRowHeader className="w-[220px]">名稱</Table.Column>
+                          <Table.Column className="w-[150px]">OCID</Table.Column>
+                          <Table.Column className="w-[170px]">Shape</Table.Column>
+                          <Table.Column className="w-[200px]">AD</Table.Column>
+                          <Table.Column className="w-[90px]">狀態</Table.Column>
+                          <Table.Column className="w-[130px]">公網 IP</Table.Column>
+                          <Table.Column className="w-[210px]">IPv6</Table.Column>
+                          <Table.Column className="w-[380px]">操作</Table.Column>
                         </Table.Header>
                         <Table.Body>
                           {instances.map(row => {
@@ -538,21 +538,23 @@ export default function InstancesPage() {
                             return (
                               <Table.Row id={row.id} key={row.id}>
                                 <Table.Cell>
-                                  <div className="flex items-center gap-1.5">
-                                    <div>
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="font-medium">{row.alias || row.displayName || "（未命名）"}</span>
+                                  <div className="flex min-w-0 items-center gap-1.5">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex min-w-0 items-center gap-1.5">
+                                        <span className="min-w-0 flex-1 truncate font-medium" title={row.alias || row.displayName || "（未命名）"}>
+                                          {row.alias || row.displayName || "（未命名）"}
+                                        </span>
                                         {row.alias ? (
-                                          <span className="rounded bg-default px-1.5 py-0.5 text-[10px] text-muted">
+                                          <span className="shrink-0 truncate rounded bg-default px-1.5 py-0.5 text-[10px] text-muted" title={row.displayName}>
                                             {row.displayName}
                                           </span>
                                         ) : null}
                                       </div>
-                                      {row.notes ? <p className="text-[11px] text-muted">{row.notes}</p> : null}
+                                      {row.notes ? <p className="truncate text-[11px] text-muted" title={row.notes}>{row.notes}</p> : null}
                                     </div>
                                     <button
                                       type="button"
-                                      className="text-muted hover:text-foreground"
+                                      className="shrink-0 text-muted hover:text-foreground"
                                       title="修改別名與備註"
                                       onClick={() => {
                                         setEditingAliasInstance(row);
@@ -568,18 +570,26 @@ export default function InstancesPage() {
                                   <button
                                     type="button"
                                     title={row.id}
-                                    className="flex items-center gap-1 font-mono text-xs text-muted hover:text-foreground"
+                                    className="flex min-w-0 items-center gap-1 font-mono text-xs text-muted hover:text-foreground"
                                     onClick={() => copyText(row.id)}
                                   >
-                                    {truncateOcid(row.id)}
-                                    <Copy aria-hidden size={12} />
+                                    <span className="min-w-0 truncate">{truncateOcid(row.id)}</span>
+                                    <Copy aria-hidden size={12} className="shrink-0" />
                                   </button>
                                 </Table.Cell>
-                                <Table.Cell><span className="text-xs">{row.shape || "—"}</span></Table.Cell>
                                 <Table.Cell>
-                                  <div className="grid gap-0.5">
-                                    <span className="text-xs">{row.availabilityDomain || "—"}</span>
-                                    {row.region ? <span className="text-[11px] text-muted">{ociRegionLabel(row.region)}</span> : null}
+                                  <span className="block max-w-full truncate text-xs" title={row.shape || undefined}>{row.shape || "—"}</span>
+                                </Table.Cell>
+                                <Table.Cell>
+                                  <div className="min-w-0">
+                                    <span className="block max-w-full truncate text-xs" title={row.availabilityDomain || undefined}>
+                                      {row.availabilityDomain || "—"}
+                                    </span>
+                                    {row.region ? (
+                                      <span className="block truncate text-[11px] text-muted" title={ociRegionLabel(row.region)}>
+                                        {ociRegionLabel(row.region)}
+                                      </span>
+                                    ) : null}
                                   </div>
                                 </Table.Cell>
                                 <Table.Cell>
@@ -588,10 +598,27 @@ export default function InstancesPage() {
                                     {lifecycleLabel(row.lifecycleState)}
                                   </Chip>
                                 </Table.Cell>
-                                <Table.Cell><span className="font-mono text-xs">{row.publicIp || "—"}</span></Table.Cell>
-                                <Table.Cell><span className="font-mono text-xs">{row.ipv6Address || "—"}</span></Table.Cell>
-                                <Table.Cell>
-                                  <div className="flex flex-wrap gap-1">
+                                <Table.Cell className="overflow-hidden">
+                                  {row.publicIp ? (
+                                    <button
+                                      type="button"
+                                      title="點擊複製"
+                                      className="block max-w-full truncate font-mono text-xs text-muted hover:text-foreground"
+                                      onClick={() => copyText(row.publicIp!)}
+                                    >
+                                      {row.publicIp}
+                                    </button>
+                                  ) : (
+                                    <span className="text-muted">—</span>
+                                  )}
+                                </Table.Cell>
+                                <Table.Cell className="overflow-hidden">
+                                  <span className="block max-w-full truncate font-mono text-xs" title={row.ipv6Address || undefined}>
+                                    {row.ipv6Address || "—"}
+                                  </span>
+                                </Table.Cell>
+                                <Table.Cell className="overflow-hidden">
+                                  <div className="flex flex-nowrap gap-1">
                                     <Button
                                       size="sm"
                                       variant="ghost"

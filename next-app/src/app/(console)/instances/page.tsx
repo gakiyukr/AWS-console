@@ -6,18 +6,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Copy,
-  Globe,
   Loader2,
-  Network,
   Plus,
-  Power,
-  PowerOff,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
   Tag,
   Terminal,
-  Trash2,
 } from "lucide-react";
 import Link from "next/link";
 import { toast } from "@heroui/react/toast";
@@ -618,7 +612,10 @@ export default function InstancesPage() {
                                   </span>
                                 </Table.Cell>
                                 <Table.Cell className="overflow-hidden">
-                                  <div className="flex flex-nowrap gap-1">
+                                  {/* 操作按鈕樣式與 AWS 機器表一致：文字按鈕、
+                                      依狀態顯示（關機狀態只顯示「開機」），細節
+                                      操作以圖示輔助但一律帶文字。 */}
+                                  <div className="flex flex-nowrap items-center gap-1">
                                     <Button
                                       size="sm"
                                       variant="ghost"
@@ -628,62 +625,51 @@ export default function InstancesPage() {
                                     >
                                       <RefreshCw aria-hidden size={14} className={refreshingIds.has(row.id) ? "animate-spin" : ""} />
                                     </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="secondary"
-                                      aria-label="開機"
-                                      isDisabled={busy || running}
-                                      onPress={() => setPendingPower({ instance: row, action: "start" })}
-                                    >
-                                      <Power aria-hidden size={14} />
-                                      開機
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="secondary"
-                                      aria-label="關機"
-                                      isDisabled={busy || row.lifecycleState === "STOPPED"}
-                                      onPress={() => { setStopForce(false); setPendingPower({ instance: row, action: "stop" }); }}
-                                    >
-                                      <PowerOff aria-hidden size={14} />
-                                      關機
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="ghost"
-                                      aria-label="重啟"
-                                      isDisabled={busy || !running}
-                                      onPress={() => setPendingPower({ instance: row, action: "reboot" })}
-                                    >
-                                      <RotateCcw aria-hidden size={14} />
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="ghost"
-                                      aria-label="換 IP"
-                                      isDisabled={busy || !running}
-                                      onPress={() => setOperation({ kind: "reboot-ip", instance: row })}
-                                    >
-                                      <Network aria-hidden size={14} />
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="ghost"
-                                      aria-label="加 IPv6"
-                                      isDisabled={busy}
-                                      onPress={() => setOperation({ kind: "ipv6", instance: row })}
-                                    >
-                                      <Globe aria-hidden size={14} />
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="ghost"
-                                      aria-label="換 IPv6"
-                                      isDisabled={busy}
-                                      onPress={() => setOperation({ kind: "rotate-ipv6", instance: row })}
-                                    >
-                                      <RefreshCw aria-hidden size={14} />
-                                    </Button>
+                                    {running ? (
+                                      <>
+                                        <Button
+                                          size="sm"
+                                          variant="secondary"
+                                          isDisabled={busy}
+                                          onPress={() => setPendingPower({ instance: row, action: "reboot" })}
+                                        >
+                                          重啟
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="secondary"
+                                          isDisabled={busy}
+                                          onPress={() => setOperation({ kind: "reboot-ip", instance: row })}
+                                        >
+                                          更換 IP
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="secondary"
+                                          isDisabled={busy}
+                                          onPress={() => setOperation({ kind: "rotate-ipv6", instance: row })}
+                                        >
+                                          IPv6
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="secondary"
+                                          isDisabled={busy}
+                                          onPress={() => { setStopForce(false); setPendingPower({ instance: row, action: "stop" }); }}
+                                        >
+                                          關閉
+                                        </Button>
+                                      </>
+                                    ) : (
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        isDisabled={busy || row.lifecycleState === "TERMINATED" || row.lifecycleState === "TERMINATING"}
+                                        onPress={() => setPendingPower({ instance: row, action: "start" })}
+                                      >
+                                        啟動
+                                      </Button>
+                                    )}
                                     <Button
                                       size="sm"
                                       variant="ghost"
@@ -704,16 +690,14 @@ export default function InstancesPage() {
                                     </Button>
                                     <Button
                                       size="sm"
-                                      variant="ghost"
-                                      className="text-danger"
-                                      aria-label="終止執行個體"
+                                      variant="danger"
                                       isDisabled={busy || row.lifecycleState === "TERMINATED" || row.lifecycleState === "TERMINATING"}
                                       onPress={() => {
                                         setTerminatingInstance(row);
                                         setPreserveBootVolume(true);
                                       }}
                                     >
-                                      <Trash2 aria-hidden size={14} />
+                                      終止
                                     </Button>
                                   </div>
                                 </Table.Cell>

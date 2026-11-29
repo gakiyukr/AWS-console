@@ -50,7 +50,7 @@ export async function POST(request: Request): Promise<Response> {
         instanceId: null,
         status: "success",
         detail: `已初始化 ${body.zone}`,
-        awsAccountId: account.id,
+        awsAccountId: Number(account.id),
       });
     } catch {
       // 日誌寫入失敗不影響成功回應
@@ -65,7 +65,7 @@ export async function POST(request: Request): Promise<Response> {
         instanceId: null,
         status: "failure",
         detail: httpError.body?.error || String(error),
-        awsAccountId: account.id,
+        awsAccountId: Number(account.id),
       });
     } catch {
       // 日誌寫入失敗不影響錯誤回應

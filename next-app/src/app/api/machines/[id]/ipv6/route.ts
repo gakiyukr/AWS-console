@@ -11,6 +11,7 @@ import { AwsRequestError } from "@/server/utils/aws-lightsail.js";
 import { parseInstanceNicInfo } from "@/server/utils/ec2-xml.js";
 import { enableEc2InstanceIpv6, enableLightsailIpv6 } from "@/server/utils/ipv6.js";
 import { resolveAwsAccount } from "@/server/utils/aws-account.js";
+import type { AwsEnv } from "@/server/utils/aws-account.js";
 import { getEnv } from "@/server/env";
 import { requireApiSession } from "@/server/api-guard";
 
@@ -67,7 +68,7 @@ export async function POST(
     return errorResponse(400, "Wavelength Zone 不支援 IPv6。");
   }
 
-  let awsEnv: Awaited<ReturnType<typeof resolveAwsAccount>>["awsEnv"];
+  let awsEnv: AwsEnv;
   let ipv6Address = "";
   let rebooted = false;
   const warnings: string[] = [];

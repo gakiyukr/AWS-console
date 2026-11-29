@@ -10,7 +10,20 @@ class AwsAccountConfigurationError extends Error {
   }
 }
 
-/** 解析指定或預設帳號，並建立只供單次 AWS 呼叫使用的執行環境。 */
+/**
+ * 已注入 AWS 憑證的執行環境（ec2Query／lightsailQuery 的第一個參數）。
+ * @typedef {Record<string, unknown> & {
+ *   AWS_ACCESS_KEY_ID: string,
+ *   AWS_SECRET_ACCESS_KEY: string,
+ *   AWS_SESSION_TOKEN?: string,
+ *   PROXY?: unknown,
+ * }} AwsEnv
+ */
+
+/**
+ * 解析指定或預設帳號，並建立只供單次 AWS 呼叫使用的執行環境。
+ * @returns {Promise<{ account: Record<string, unknown>, awsEnv: AwsEnv }>}
+ */
 export async function resolveAwsAccount(env, rawAccountId) {
   if (!env?.DB)
     throw new AwsAccountConfigurationError("D1 資料庫尚未設定", 503);

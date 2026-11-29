@@ -6,10 +6,27 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "@heroui/react/toast";
 import { readError, readJson, toastDanger } from "@/lib/api-client";
+import { readDeploymentStream } from "@/lib/deployment-stream";
 import type { MachineRow } from "@/components/machine-table";
 
 export type Platform = "ec2" | "lightsail";
 export type PowerAction = "start" | "stop" | "reboot" | "terminate";
+
+// 換 IP SSE 的 stage → 繁中標籤（EC2 與 Lightsail 共用）
+const REBOOT_IP_STAGE_LABELS: Record<string, string> = {
+  pre_check: "檢查執行個體狀態",
+  stopping: "送出停止請求",
+  waiting_stopped: "等待執行個體停止",
+  starting: "送出啟動請求",
+  started: "執行個體啟動中",
+  waiting_ip: "等待新公網 IP",
+  completed: "已取得新公網 IP",
+  delete: "釋放舊 IP／停止執行個體",
+  create: "配置新 IP／啟動執行個體",
+  ipv6: "輪換 IPv6",
+  ddns: "同步 DNS",
+  heartbeat: "處理中",
+};
 
 const POWER_ACTION_TOASTS: Record<PowerAction, string> = {
   start: "已送出啟動請求",
@@ -77,6 +94,32 @@ export function useMachines(platform: Platform) {
     }
   }
 
+  /**
+   * 輪詢機器清單直到目標機器符合條件（3 秒 × 40，最多 2 分鐘）。
+   * 每輪都是一次獨立請求，避免長操作把子請求塞進同一個 Worker 呼叫。
+   */
+  async function pollMachineUntil(
+    machineId: number,
+    done: (machine: MachineRow | null) => boolean,
+    attempts = 40,
+  ): Promise<void> {
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      try {
+        const response = await fetch(`/api/machines?platform=${platform}`);
+        if (!response.ok) continue;
+        const rows = await readJson<MachineRow[]>(response);
+        setMachines(rows);
+        if (done(rows.find(item => item.id === machineId) ?? null)) {
+          return;
+        }
+      } catch {
+        // 單次查詢失敗不中止整體輪詢
+      }
+    }
+    toastDanger("狀態更新逾時，請手動重新整理。");
+  }
+
   /** 直接執行的電源操作（start 不經確認；stop/reboot/terminate 先開對話框）。 */
   async function performAction(machine: MachineRow, action: PowerAction) {
     setActionPendingId(machine.id);
@@ -90,9 +133,19 @@ export function useMachines(platform: Platform) {
         throw new Error(await readError(response));
       }
       toast.success(`${machine.name} ${POWER_ACTION_TOASTS[action]}`);
-      // 給 AWS 一點時間反映狀態，再重新載入
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      await loadMachines();
+      if (action === "reboot") {
+        // EC2／Lightsail 的 reboot 不改變 instance state，無法以狀態確認，
+        // 延遲刷新一次取得最新資訊即可。
+        await new Promise(resolve => setTimeout(resolve, 8_000));
+        await loadMachines();
+      } else {
+        const reached = action === "start"
+          ? (row: MachineRow | null) => row?.state === "running"
+          : action === "stop"
+            ? (row: MachineRow | null) => row?.state === "stopped"
+            : (row: MachineRow | null) => !row || row.state === "terminated";
+        await pollMachineUntil(machine.id, reached);
+      }
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "操作失敗");
     } finally {
@@ -166,13 +219,22 @@ export function useMachines(platform: Platform) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ includeIpv6: rebootIpIncludeIpv6 && !machine.isWavelength }),
       });
-      if (!response.ok) throw new Error(await readError(response));
-      const payload = await readJson<{ message?: string }>(response);
-      toast.success(payload.message || "已送出停止→啟動請求（將更換公網 IP）。");
+      // SSE 長查詢：逐階段顯示停止→等待→啟動→DNS，完成即帶新 IP
+      const result = await readDeploymentStream(response, {
+        stageLabels: REBOOT_IP_STAGE_LABELS,
+        onProgress: message => toast.success(message),
+      });
+      toast.success(typeof result.message === "string" ? result.message : "已更換公網 IP");
+      if (typeof result.ddnsWarning === "string" && result.ddnsWarning) {
+        toastDanger(result.ddnsWarning);
+      }
+      await loadMachines();
+      // EC2 的 SSE 在 start 送出後即結束；持續查詢直到回到 running
+      await pollMachineUntil(machine.id, row => row?.state === "running");
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "更換 IP 失敗");
-    } finally {
       await loadMachines();
+    } finally {
       setRebootIpPending(false);
       setActionPendingId(null);
     }

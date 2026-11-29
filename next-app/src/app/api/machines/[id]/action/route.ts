@@ -7,6 +7,7 @@ import { performLightsailPowerAction } from "@/server/utils/lightsail-power.js";
 import { performPowerAction } from "@/server/utils/power.js";
 import { syncMachineDdns } from "@/server/utils/ddns.js";
 import { resolveAwsAccount } from "@/server/utils/aws-account.js";
+import type { AwsEnv } from "@/server/utils/aws-account.js";
 import { getEnv } from "@/server/env";
 import { requireApiSession } from "@/server/api-guard";
 
@@ -60,7 +61,7 @@ export async function POST(
   const powerAction = action as keyof typeof POWER_ACTIONS;
   let ddnsWarning: string | undefined;
 
-  let awsEnv: Awaited<ReturnType<typeof resolveAwsAccount>>["awsEnv"];
+  let awsEnv: AwsEnv;
   try {
     ({ awsEnv } = await resolveAwsAccount(env, machine.awsAccountId));
     // 依平台分流：Lightsail 用 StartInstance/StopInstance/RebootInstance/DeleteInstance

@@ -102,6 +102,7 @@ export default function InstancesPage() {
   const [pendingPower, setPendingPower] = useState<{ instance: InstanceRow, action: PendingPowerAction } | null>(null);
   const [powerSubmitting, setPowerSubmitting] = useState(false);
   const [stopForce, setStopForce] = useState(false);
+  const [forceReboot, setForceReboot] = useState(false);
   const [cleanHost, setCleanHost] = useState(true);
   const [operation, setOperation] = useState<PendingOperation | null>(null);
   const [operationRunning, setOperationRunning] = useState(false);
@@ -236,8 +237,10 @@ export default function InstancesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 電源操作送出後：輪詢單台狀態直到目標態（3s × 40）
-  function pollInstanceStatus(instanceId: string, targetStates: string[], attempt = 0, instanceRegion = "") {
+  // 電源操作送出後：輪詢單台狀態直到目標態（3s × 40）。
+  // pendingFromState：目標態與操作前相同時（重啟）必須先離開此狀態，
+  // 避免 OCI 尚未轉態就被誤判為已完成。
+  function pollInstanceStatus(instanceId: string, targetStates: string[], attempt = 0, instanceRegion = "", pendingFromState = "") {
     if (attempt >= POWER_POLL_MAX_ATTEMPTS) {
       pollingIdsRef.current.delete(instanceId);
       setPollingIds(previous => {
@@ -261,20 +264,30 @@ export default function InstancesPage() {
           setInstances(previous => previous.map(row => row.id === instanceId
             ? { ...row, lifecycleState: payload.instance.lifecycleState }
             : row));
-          if (targetStates.includes(payload.instance.lifecycleState)) {
+          const state = payload.instance.lifecycleState;
+          const stillSameAsBefore = pendingFromState !== "" && state === pendingFromState;
+          if (targetStates.includes(state) && !stillSameAsBefore) {
             pollingIdsRef.current.delete(instanceId);
             setPollingIds(previous => {
               const next = new Set(previous);
               next.delete(instanceId);
               return next;
             });
-            toast.success(`狀態已更新：${lifecycleLabel(payload.instance.lifecycleState)}`);
+            toast.success(`狀態已更新：${lifecycleLabel(state)}`);
             return;
           }
+          pollInstanceStatus(
+            instanceId,
+            targetStates,
+            attempt + 1,
+            instanceRegion,
+            stillSameAsBefore ? pendingFromState : "",
+          );
+          return;
         }
-        pollInstanceStatus(instanceId, targetStates, attempt + 1, instanceRegion);
+        pollInstanceStatus(instanceId, targetStates, attempt + 1, instanceRegion, pendingFromState);
       } catch {
-        pollInstanceStatus(instanceId, targetStates, attempt + 1, instanceRegion);
+        pollInstanceStatus(instanceId, targetStates, attempt + 1, instanceRegion, pendingFromState);
       }
     }, POWER_POLL_INTERVAL_MS);
     pollTimersRef.current.set(instanceId, timer);
@@ -318,7 +331,11 @@ export default function InstancesPage() {
   async function submitPowerAction() {
     if (!pendingPower) return;
     const { instance, action } = pendingPower;
-    const resolvedAction = action === "stop" && stopForce ? "force-stop" : action;
+    const resolvedAction = action === "stop" && stopForce
+      ? "force-stop"
+      : action === "reboot" && forceReboot
+        ? "force-reboot"
+        : action;
     setPowerSubmitting(true);
     try {
       const response = await fetch(`/api/instances/${encodeURIComponent(instance.id)}/action`, {
@@ -331,8 +348,12 @@ export default function InstancesPage() {
       toast.success(`${lifecycleLabel(instance.lifecycleState)} → 操作已送出`);
       setPendingPower(null);
       setStopForce(false);
+      setForceReboot(false);
       setPollingIds(previous => new Set(previous).add(instance.id));
-      pollInstanceStatus(instance.id, payload.targetStates, 0, instance.region);
+      // 重啟前後同為 RUNNING：必須先觀察到離開 RUNNING 才接受回到 RUNNING，
+      // 否則送出後第一次輪詢就會誤判完成、UI 停在舊狀態。
+      const pendingFromState = resolvedAction === "reboot" || resolvedAction === "force-reboot" ? "RUNNING" : "";
+      pollInstanceStatus(instance.id, payload.targetStates, 0, instance.region, pendingFromState);
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "電源操作失敗");
     } finally {
@@ -911,7 +932,7 @@ export default function InstancesPage() {
       {/* 開機／關機／重啟確認 */}
       <ConfirmDialog
         open={pendingPower !== null}
-        onOpenChange={open => { if (!open) { setPendingPower(null); setStopForce(false); } }}
+        onOpenChange={open => { if (!open) { setPendingPower(null); setStopForce(false); setForceReboot(false); } }}
         title={powerDialogTitle(pendingPower?.action)}
         confirmLabel="確認執行"
         pending={powerSubmitting}
@@ -934,7 +955,19 @@ export default function InstancesPage() {
               </div>
             ) : null}
             {pendingPower.action === "reboot" ? (
-              <p className="text-xs text-muted">將以 SOFTRESET 優雅重啟；強制重啟（RESET）風險較高，未在此提供。</p>
+              <div className="flex items-center justify-between rounded-md border border-divider p-3">
+                <div className="space-y-0.5 pr-2">
+                  <Label htmlFor="force-reboot-switch" className="text-sm font-medium cursor-pointer">強制重啟（RESET）</Label>
+                  <p className="text-xs text-muted">
+                    優雅重啟（SOFTRESET）無反應時使用；相當於斷電重啟，未寫入磁碟的資料可能遺失
+                  </p>
+                </div>
+                <Switch
+                  id="force-reboot-switch"
+                  checked={forceReboot}
+                  onCheckedChange={setForceReboot}
+                />
+              </div>
             ) : null}
           </div>
         ) : null}

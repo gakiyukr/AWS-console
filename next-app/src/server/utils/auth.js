@@ -106,10 +106,17 @@ export function getSessionFromRequest(request) {
   return getCookieFromRequest(request, SESSION_COOKIE);
 }
 
+/**
+ * session cookie 必須是 SameSite=Lax：OIDC 回呼（IdP → callback → 主控台）
+ * 屬跨站頂層導航，整條導航鏈的 site-for-cookies 仍屬 IdP；
+ * Strict 會讓 callback 後導向的 `/` 不帶 session，守衛誤判未登入
+ * （症狀：登入後彈回 /login，再點一次才進去）。Lax 允許跨站頂層 GET
+ * 導航攜帶 cookie，同時仍擋掉跨站 POST/PUT/DELETE，足以防 CSRF。
+ */
 export function buildSessionCookie(sessionValue) {
-  return `${SESSION_COOKIE}=${encodeURIComponent(sessionValue)}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${SESSION_MAX_AGE_MS / 1000}`;
+  return `${SESSION_COOKIE}=${encodeURIComponent(sessionValue)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${SESSION_MAX_AGE_MS / 1000}`;
 }
 
 export function buildClearedSessionCookie() {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0`;
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`;
 }

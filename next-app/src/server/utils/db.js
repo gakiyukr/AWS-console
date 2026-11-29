@@ -943,7 +943,7 @@ export async function activatePendingSsoSetup(db, id, encryptionKey, now = Date.
 
 // ─── OCI 帳號管理 ───────────────────────────────────────────────
 
-const OCI_ACCOUNT_COLUMNS = "id, name, tenancy_ocid AS tenancyOcid, user_ocid AS userOcid, fingerprint, region, compartment_ocid AS compartmentOcid, key_ciphertext AS keyCiphertext, key_iv AS keyIv, key_hint AS keyHint, encryption_key_version AS encryptionKeyVersion, enabled, is_default AS isDefault, proxy_id AS proxyId, last_verified_at AS lastVerifiedAt, created_at AS createdAt, updated_at AS updatedAt";
+const OCI_ACCOUNT_COLUMNS = "id, name, tenancy_ocid AS tenancyOcid, user_ocid AS userOcid, fingerprint, region, compartment_ocid AS compartmentOcid, key_ciphertext AS keyCiphertext, key_iv AS keyIv, key_hint AS keyHint, encryption_key_version AS encryptionKeyVersion, enabled, is_default AS isDefault, proxy_id AS proxyId, plan_type AS planType, last_verified_at AS lastVerifiedAt, created_at AS createdAt, updated_at AS updatedAt";
 
 function normalizeOciAccount(row) {
   return row ? { ...row, enabled: Boolean(row.enabled), isDefault: Boolean(row.isDefault), proxyId: row.proxyId ? Number(row.proxyId) : null } : null;

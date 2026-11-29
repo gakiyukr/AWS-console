@@ -4,6 +4,7 @@ import { errorResponse, jsonResponse } from "@/server/utils/http.js";
 import { validateInput } from "@/server/utils/validate.js";
 import { resolveOciAccount, toOciAccountHttpError } from "@/server/utils/oci-account.js";
 import { listCreateOptions } from "@/server/utils/oci-launch.js";
+import { listCompartments } from "@/server/utils/oci-identity.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { getEnv } from "@/server/env";
 import { requireApiSession } from "@/server/api-guard";
@@ -25,8 +26,17 @@ export async function GET(request: Request): Promise<Response> {
 
   try {
     const { ociAccount, privateKeyPem } = await resolveOciAccount(env, accountId || undefined, { region: region || undefined });
-    const options = await listCreateOptions({ account: ociAccount, privateKeyPem });
-    return jsonResponse({ ...options, compartmentOcid: ociAccount.compartmentOcid, region: ociAccount.region });
+    // compartment 清單讀取失敗不阻擋建機（回退帳號預設 compartment）
+    const [options, compartments] = await Promise.all([
+      listCreateOptions({ account: ociAccount, privateKeyPem }),
+      listCompartments({ account: ociAccount, privateKeyPem }).catch(() => []),
+    ]);
+    return jsonResponse({
+      ...options,
+      compartments,
+      compartmentOcid: ociAccount.compartmentOcid,
+      region: ociAccount.region,
+    });
   } catch (error) {
     // 記錄 OCI 原始錯誤（代碼／狀態／訊息），Dashboard Workers Logs 可查
     const diag = error as { ociCode?: string, statusCode?: number };

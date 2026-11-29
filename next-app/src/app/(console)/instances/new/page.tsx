@@ -41,6 +41,7 @@ interface CreateOptions {
       prohibitPublicIpOnLaunch: boolean
     }>
   }>
+  compartments: Array<{ id: string, name: string, isRoot: boolean }>
   compartmentOcid: string
   region: string
 }
@@ -84,6 +85,8 @@ export default function NewInstancePage() {
   const [imagesLoading, setImagesLoading] = useState(false);
 
   const [displayName, setDisplayName] = useState("");
+  // 目標 compartment（預設帳號 compartment，可選子區間）
+  const [compartmentId, setCompartmentId] = useState("");
   const [ad, setAd] = useState("");
   const [shape, setShape] = useState("");
   const [ocpus, setOcpus] = useState(1);
@@ -167,6 +170,7 @@ export default function NewInstancePage() {
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<CreateOptions>(response);
       setOptions(payload);
+      setCompartmentId(payload.compartmentOcid || "");
 
       // 預設值：第一個 AD；shape 優先 A1.Flex，其次 E2.1.Micro，最後第一個
       const firstAd = payload.availabilityDomains[0]?.name || "";
@@ -417,6 +421,7 @@ export default function NewInstancePage() {
           accountId,
           region,
           displayName,
+          ...(compartmentId ? { compartmentId } : {}),
           availabilityDomain: ad,
           shape,
           ...(selectedShape?.isFlex ? { ocpus, memoryInGBs } : {}),
@@ -549,6 +554,21 @@ export default function NewInstancePage() {
                     onChange={event => setDisplayName(event.target.value)}
                     disabled={submitting}
                   />
+                </div>
+                <div className="grid gap-2">
+                  <label htmlFor="new-compartment" className="text-sm font-medium">Compartment（區間）</label>
+                  <CustomSelect
+                    id="new-compartment"
+                    value={compartmentId}
+                    placeholder="使用帳號預設 compartment"
+                    disabled={submitting || optionsLoading || (options?.compartments?.length || 0) <= 1}
+                    options={(options?.compartments || []).map(item => ({
+                      value: item.id,
+                      label: `${item.name}${item.isRoot ? "（根）" : ""}`,
+                    }))}
+                    onChange={setCompartmentId}
+                  />
+                  <p className="text-xs text-muted">建立到哪個區間；預設為帳號設定的 compartment。</p>
                 </div>
                 <div className="grid gap-2">
                   <label htmlFor="new-ad" className="text-sm font-medium">Availability Domain</label>

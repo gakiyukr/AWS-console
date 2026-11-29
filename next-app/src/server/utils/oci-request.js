@@ -225,21 +225,58 @@ export async function ociSignedFetch(options) {
   };
 
   let response;
+  const callStartedAt = Date.now();
   try {
     response = account?.proxy
       ? await fetchViaProxy(url, fetchOptions, account.proxy)
       : await fetch(url, fetchOptions);
   } catch (err) {
+    // API 呼叫日誌（D 觀測）：每行 JSON 便於 Workers Logs 篩選 [OCI_CALL]。
+    // 不記錄 query/body 內容，避免機密外洩。
+    logOciCall({
+      accountId: account?.id,
+      service,
+      method,
+      path,
+      status: err?.statusCode ?? 502,
+      durationMs: Date.now() - callStartedAt,
+      error: err instanceof Error ? err.message : String(err),
+    });
     if (err instanceof OciApiError) throw err;
     if (err instanceof Error && err.name === "TimeoutError") {
       throw new OciApiError(`OCI API 請求逾時（${OCI_FETCH_TIMEOUT_MS / 1000} 秒）`, 504, { retryable: true });
     }
     throw new OciApiError(`無法連上 OCI API（${url.host}）：${err?.message || ""}`, 502);
   }
+  logOciCall({
+    accountId: account?.id,
+    service,
+    method,
+    path,
+    status: response.status,
+    durationMs: Date.now() - callStartedAt,
+  });
   if (!response.ok) {
     throw await ociErrorFromResponse(response);
   }
   return response;
+}
+
+/** 輸出單行結構化 API 呼叫日誌（Workers Logs 可依 [OCI_CALL] 篩選）。 */
+function logOciCall(entry) {
+  try {
+    console.log(`[OCI_CALL] ${JSON.stringify({
+      accountId: entry.accountId ?? null,
+      service: entry.service,
+      method: entry.method,
+      path: entry.path,
+      status: entry.status,
+      durationMs: entry.durationMs,
+      ...(entry.error ? { error: String(entry.error).slice(0, 200) } : {}),
+    })}`);
+  } catch {
+    // 日誌失敗不影響請求
+  }
 }
 
 /** 從簽章字串取出指定 header 的值（簽章過的值須與請求標頭一致）。 */

@@ -9,6 +9,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Tag,
   Terminal,
@@ -67,6 +68,8 @@ const OPERATION_STAGE_LABELS: Record<string, string> = {
   create: "配置新 IP",
   "agent-submit": "送出 Agent 指令",
   "agent-exec": "主機端執行中",
+  retry: "網段重試",
+  dns: "同步 DNS",
   done: "完成",
 };
 
@@ -118,6 +121,23 @@ export default function InstancesPage() {
   const [aliasValue, setAliasValue] = useState("");
   const [notesValue, setNotesValue] = useState("");
   const [savingAlias, setSavingAlias] = useState(false);
+
+  // 更多設定對話框（改規格／改名／root 密碼／關閉 IPv6）
+  const [settingsTarget, setSettingsTarget] = useState<InstanceRow | null>(null);
+  const [settingsTab, setSettingsTab] = useState<"spec" | "rename" | "password" | "ipv6">("spec");
+  const [specOcpus, setSpecOcpus] = useState("");
+  const [specMemory, setSpecMemory] = useState("");
+  const [renameValue, setRenameValue] = useState("");
+  const [rootPassword, setRootPassword] = useState("");
+  const [settingsPending, setSettingsPending] = useState(false);
+
+  // 換 IP 進階選項：目標網段與 DNS 同步
+  const [cidrInput, setCidrInput] = useState("");
+  const [cidrList, setCidrList] = useState<string[]>([]);
+  const [cidrsLoading, setCidrsLoading] = useState(false);
+  const [cidrSuggestions, setCidrSuggestions] = useState<string[]>([]);
+  const [dnsRecord, setDnsRecord] = useState("");
+  const [dnsProxied, setDnsProxied] = useState(false);
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -335,6 +355,11 @@ export default function InstancesPage() {
       if (operation.kind === "firewall") {
         payload.cleanHost = cleanHost;
       }
+      if (operation.kind === "reboot-ip") {
+        if (cidrList.length > 0) payload.cidrs = cidrList;
+        if (dnsRecord.trim()) payload.dnsRecord = dnsRecord.trim();
+        if (dnsRecord.trim() && dnsProxied) payload.dnsProxied = true;
+      }
       const response = await fetch(`/api/instances/${encodeURIComponent(operation.instance.id)}/${operation.kind}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -349,6 +374,13 @@ export default function InstancesPage() {
         }
       }
       setOperation(null);
+      if (operation.kind === "reboot-ip") {
+        setCidrList([]);
+        setCidrInput("");
+        setCidrSuggestions([]);
+        setDnsRecord("");
+        setDnsProxied(false);
+      }
       await loadInstances(accountId);
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "操作失敗");
@@ -362,6 +394,141 @@ export default function InstancesPage() {
       () => toast.success("已複製"),
       () => toastDanger("複製失敗"),
     );
+  }
+
+  // 開啟「更多設定」對話框並初始化表單
+  function openSettings(instance: InstanceRow) {
+    setSettingsTarget(instance);
+    setSettingsTab("spec");
+    setSpecOcpus("");
+    setSpecMemory("");
+    setRenameValue(instance.displayName || "");
+    setRootPassword("");
+  }
+
+  // 改規格（Flex shape）
+  async function submitSpec() {
+    if (!settingsTarget) return;
+    setSettingsPending(true);
+    try {
+      const body: Record<string, unknown> = {
+        accountId,
+        region: settingsTarget.region || undefined,
+      };
+      if (specOcpus.trim()) body.ocpus = Number(specOcpus);
+      if (specMemory.trim()) body.memoryInGBs = Number(specMemory);
+      const response = await fetch(`/api/instances/${encodeURIComponent(settingsTarget.id)}/spec`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      toast.success("規格已更新（OCI 幾分鐘內生效）");
+      setSettingsTarget(null);
+      await loadInstances(accountId);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "更新規格失敗");
+    } finally {
+      setSettingsPending(false);
+    }
+  }
+
+  // 改顯示名稱
+  async function submitRename() {
+    if (!settingsTarget) return;
+    setSettingsPending(true);
+    try {
+      const response = await fetch(`/api/instances/${encodeURIComponent(settingsTarget.id)}/name`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId,
+          region: settingsTarget.region || undefined,
+          name: renameValue.trim(),
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      toast.success("名稱已更新");
+      setSettingsTarget(null);
+      await loadInstances(accountId);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "更新名稱失敗");
+    } finally {
+      setSettingsPending(false);
+    }
+  }
+
+  // 透過 Cloud Agent 重置 root 密碼（SSE）
+  async function submitRootPassword() {
+    if (!settingsTarget) return;
+    setSettingsPending(true);
+    try {
+      const response = await fetch(`/api/instances/${encodeURIComponent(settingsTarget.id)}/root-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId,
+          region: settingsTarget.region || undefined,
+          password: rootPassword,
+        }),
+      });
+      await readDeploymentStream(response, {
+        stageLabels: OPERATION_STAGE_LABELS,
+        onProgress: message => toast.success(message),
+      });
+      toast.success("root 密碼已更新");
+      setSettingsTarget(null);
+      setRootPassword("");
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "重置 root 密碼失敗");
+    } finally {
+      setSettingsPending(false);
+    }
+  }
+
+  // 關閉 IPv6（刪除 VNIC 全部 IPv6 位址）
+  async function submitDisableIpv6() {
+    if (!settingsTarget) return;
+    setSettingsPending(true);
+    try {
+      const response = await fetch(`/api/instances/${encodeURIComponent(settingsTarget.id)}/ipv6`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId, region: settingsTarget.region || undefined }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      const payload = await readJson<{ removed: number }>(response);
+      toast.success(payload.removed > 0 ? `已移除 ${payload.removed} 個 IPv6 位址` : "沒有可移除的 IPv6 位址");
+      setSettingsTarget(null);
+      await loadInstances(accountId);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "關閉 IPv6 失敗");
+    } finally {
+      setSettingsPending(false);
+    }
+  }
+
+  // 載入目前區域的 OCI 官方網段清單
+  async function loadCidrSuggestions() {
+    const targetRegion = operation?.instance.region || regionFilter || region || selectedAccount?.region || "";
+    if (!targetRegion) {
+      toastDanger("無法判定區域，請先選擇區域");
+      return;
+    }
+    setCidrsLoading(true);
+    try {
+      const response = await fetch(`/api/instances/oci-cidrs?region=${encodeURIComponent(targetRegion)}`);
+      if (!response.ok) throw new Error(await readError(response));
+      const payload = await readJson<{ cidrs: string[] }>(response);
+      setCidrSuggestions(payload.cidrs);
+      if (payload.cidrs.length === 0) {
+        toastDanger("此區域沒有可用的官方網段資料");
+      }
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "載入網段清單失敗");
+    } finally {
+      setCidrsLoading(false);
+    }
   }
 
   // 終止執行個體（Phase 2）
@@ -690,6 +857,15 @@ export default function InstancesPage() {
                                     </Button>
                                     <Button
                                       size="sm"
+                                      variant="ghost"
+                                      aria-label="更多設定"
+                                      isDisabled={busy || row.lifecycleState === "TERMINATED" || row.lifecycleState === "TERMINATING"}
+                                      onPress={() => openSettings(row)}
+                                    >
+                                      <Settings2 aria-hidden size={14} />
+                                    </Button>
+                                    <Button
+                                      size="sm"
                                       variant="danger"
                                       isDisabled={busy || row.lifecycleState === "TERMINATED" || row.lifecycleState === "TERMINATING"}
                                       onPress={() => {
@@ -765,12 +941,112 @@ export default function InstancesPage() {
         onConfirm={runOperation}
       >
         {operation ? (
-          <OperationWarning
-            kind={operation.kind}
-            cleanHost={cleanHost}
-            setCleanHost={setCleanHost}
-            isInstanceRunning={operation.instance.lifecycleState === "RUNNING"}
-          />
+          <div className="grid gap-4">
+            <OperationWarning
+              kind={operation.kind}
+              cleanHost={cleanHost}
+              setCleanHost={setCleanHost}
+              isInstanceRunning={operation.instance.lifecycleState === "RUNNING"}
+            />
+            {operation.kind === "reboot-ip" ? (
+              <div className="grid gap-4 border-t border-divider pt-4">
+                <div className="grid gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium">目標網段（可選）</p>
+                    <Button size="sm" variant="ghost" isDisabled={cidrsLoading} onPress={() => void loadCidrSuggestions()}>
+                      {cidrsLoading ? <Loader2 aria-hidden size={12} className="animate-spin" /> : null}
+                      載入此區域網段
+                    </Button>
+                  </div>
+                  <div className="flex gap-2">
+                    <Input
+                      value={cidrInput}
+                      placeholder="例：203.0.113.0/24"
+                      onChange={event => setCidrInput(event.target.value)}
+                      onKeyDown={event => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          const value = cidrInput.trim();
+                          if (value && !cidrList.includes(value) && cidrList.length < 10) {
+                            setCidrList(prev => [...prev, value]);
+                            setCidrInput("");
+                          }
+                        }
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isDisabled={!cidrInput.trim() || cidrList.length >= 10}
+                      onPress={() => {
+                        const value = cidrInput.trim();
+                        if (!value || cidrList.includes(value) || cidrList.length >= 10) return;
+                        setCidrList(prev => [...prev, value]);
+                        setCidrInput("");
+                      }}
+                    >
+                      加入
+                    </Button>
+                  </div>
+                  {cidrList.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {cidrList.map(cidr => (
+                        <button
+                          key={cidr}
+                          type="button"
+                          className="rounded-full border border-divider px-2 py-0.5 font-mono text-[11px] text-muted hover:border-danger hover:text-danger"
+                          onClick={() => setCidrList(prev => prev.filter(item => item !== cidr))}
+                        >
+                          {cidr} ✕
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  {cidrSuggestions.length > 0 ? (
+                    <div className="max-h-32 overflow-y-auto rounded-md border border-divider p-2">
+                      <div className="flex flex-wrap gap-1">
+                        {cidrSuggestions
+                          .filter(cidr => !cidrList.includes(cidr))
+                          .slice(0, 60)
+                          .map(cidr => (
+                            <button
+                              key={cidr}
+                              type="button"
+                              className="rounded border border-divider px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-accent hover:text-foreground"
+                              onClick={() => setCidrList(prev => (prev.length >= 10 || prev.includes(cidr) ? prev : [...prev, cidr]))}
+                            >
+                              {cidr}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  ) : null}
+                  <p className="text-[11px] text-muted">
+                    不選則完全隨機；選了會反覆重建 IP 至多 8 次，直到落在任一網段內。
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <p className="text-xs font-medium">同步 Cloudflare DNS（可選）</p>
+                  <Input
+                    value={dnsRecord}
+                    placeholder="完整 FQDN，例：host.example.com"
+                    onChange={event => setDnsRecord(event.target.value)}
+                  />
+                  <div className="flex items-center justify-between rounded-md border border-divider p-3">
+                    <div className="space-y-0.5">
+                      <Label htmlFor="dns-proxied-switch" className="text-sm font-medium cursor-pointer">開啟 Cloudflare 代理（橙色雲朵）</Label>
+                      <p className="text-xs text-muted">關閉時為 DNS-only、TTL 60；域名需先在「設定 → DDNS」登錄</p>
+                    </div>
+                    <Switch
+                      id="dns-proxied-switch"
+                      checked={dnsProxied}
+                      onCheckedChange={setDnsProxied}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
         ) : null}
       </ConfirmDialog>
 
@@ -836,6 +1112,125 @@ export default function InstancesPage() {
               className="mt-1"
             />
           </div>
+        </div>
+      </ConfirmDialog>
+
+      {/* 更多設定：改規格／改名／root 密碼／關閉 IPv6 */}
+      <ConfirmDialog
+        open={settingsTarget !== null}
+        onOpenChange={open => { if (!open && !settingsPending) setSettingsTarget(null); }}
+        title={`執行個體設定：${settingsTarget?.displayName || ""}`}
+        confirmLabel={
+          settingsTab === "spec" ? "儲存規格"
+            : settingsTab === "rename" ? "儲存名稱"
+              : settingsTab === "password" ? "重置密碼"
+                : "關閉 IPv6"
+        }
+        pending={settingsPending}
+        danger={settingsTab === "ipv6"}
+        onConfirm={() => {
+          if (settingsTab === "spec") void submitSpec();
+          else if (settingsTab === "rename") void submitRename();
+          else if (settingsTab === "password") void submitRootPassword();
+          else void submitDisableIpv6();
+        }}
+      >
+        <div className="grid gap-4 text-sm">
+          <div className="flex flex-wrap gap-1">
+            <Button size="sm" variant={settingsTab === "spec" ? "primary" : "secondary"} onPress={() => setSettingsTab("spec")}>
+              修改規格
+            </Button>
+            <Button size="sm" variant={settingsTab === "rename" ? "primary" : "secondary"} onPress={() => setSettingsTab("rename")}>
+              修改名稱
+            </Button>
+            <Button size="sm" variant={settingsTab === "password" ? "primary" : "secondary"} onPress={() => setSettingsTab("password")}>
+              root 密碼
+            </Button>
+            <Button size="sm" variant={settingsTab === "ipv6" ? "primary" : "secondary"} onPress={() => setSettingsTab("ipv6")}>
+              關閉 IPv6
+            </Button>
+          </div>
+
+          {settingsTab === "spec" ? (
+            <div className="grid gap-3">
+              <p className="text-xs text-muted">
+                目前 shape：<span className="font-mono">{settingsTarget?.shape || "—"}</span>。
+                只有 Flex shape 可調整 OCPU／記憶體；固定規格（如 E2.1.Micro）不支援。
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="grid gap-1">
+                  <Label htmlFor="spec-ocpus">OCPU</Label>
+                  <Input
+                    id="spec-ocpus"
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={specOcpus}
+                    placeholder="留空維持現值"
+                    onChange={event => setSpecOcpus(event.target.value)}
+                  />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="spec-memory">記憶體（GB）</Label>
+                  <Input
+                    id="spec-memory"
+                    type="number"
+                    min={1}
+                    max={1024}
+                    value={specMemory}
+                    placeholder="留空維持現值"
+                    onChange={event => setSpecMemory(event.target.value)}
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] text-muted">
+                A1.Flex 免費額度上限 4 OCPU／24GB；變更由 OCI 於幾分鐘內套用，可能觸發重啟。
+              </p>
+            </div>
+          ) : null}
+
+          {settingsTab === "rename" ? (
+            <div className="grid gap-3">
+              <div className="grid gap-1">
+                <Label htmlFor="rename-input">顯示名稱（OCI displayName）</Label>
+                <Input
+                  id="rename-input"
+                  value={renameValue}
+                  maxLength={255}
+                  onChange={event => setRenameValue(event.target.value)}
+                />
+              </div>
+              <p className="text-[11px] text-muted">這會修改 OCI 端的執行個體名稱；D1 的自訂別名不受影響。</p>
+            </div>
+          ) : null}
+
+          {settingsTab === "password" ? (
+            <div className="grid gap-3">
+              <div className="grid gap-1">
+                <Label htmlFor="root-password-input">新的 root 密碼</Label>
+                <Input
+                  id="root-password-input"
+                  type="password"
+                  value={rootPassword}
+                  placeholder="8-64 字元"
+                  onChange={event => setRootPassword(event.target.value)}
+                />
+              </div>
+              <p className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning">
+                透過 Oracle Cloud Agent（Run Command）於主機執行 chpasswd 並啟用 SSH 密碼登入；
+                執行個體必須為 RUNNING 且已啟用 Run Command 外掛。密碼不會寫入資料庫或日誌。
+              </p>
+            </div>
+          ) : null}
+
+          {settingsTab === "ipv6" ? (
+            <div className="grid gap-3">
+              <p>刪除此執行個體主要 VNIC 的全部 IPv6 位址。</p>
+              <p className="rounded-md border border-danger/40 bg-danger/10 p-3 text-xs text-danger">
+                使用中的 IPv6 連線會中斷；VCN／子網的 IPv6 CIDR 不受影響，公網 IPv4 也不受影響。
+              </p>
+            </div>
+          ) : null}
         </div>
       </ConfirmDialog>
     </div>

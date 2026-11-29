@@ -8,6 +8,7 @@ import { resolveOciAccount } from "@/server/utils/oci-account.js";
 import { resolveInstanceContext } from "@/server/utils/oci-regions.js";
 import { getInstance } from "@/server/utils/oci-compute.js";
 import { getPrimaryVnic, rotateEphemeralPublicIp } from "@/server/utils/oci-network.js";
+import { syncOciInstanceDns } from "@/server/utils/oci-dns.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { appendOperationLog } from "@/server/utils/db.js";
 import { getEnv } from "@/server/env";
@@ -36,6 +37,20 @@ export async function POST(
     ? String(body.accountId)
     : "";
   const region = typeof body.region === "string" ? body.region.trim() : "";
+  // 目標網段（可選）：空清單即一般隨機換 IP；有值時重試至多 8 次直到命中。
+  const rawCidrs = Array.isArray(body.cidrs) ? body.cidrs : [];
+  if (rawCidrs.length > 10) {
+    return errorResponse(400, "目標網段最多 10 條");
+  }
+  const cidrs = rawCidrs.map((value: unknown) => String(value || "").trim()).filter(Boolean);
+  for (const cidr of cidrs) {
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(cidr)) {
+      return errorResponse(400, `網段格式無效：${cidr}（需為 IPv4 CIDR，如 203.0.113.0/24）`);
+    }
+  }
+  // 換 IP 後同步 Cloudflare DNS（可選）
+  const dnsRecord = typeof body.dnsRecord === "string" ? body.dnsRecord.trim().toLowerCase() : "";
+  const dnsProxied = body.dnsProxied === true;
 
   // 操作前置（憑證、VNIC）在建立串流前完成，錯誤以一般 JSON 回應
   let ctx;
@@ -71,14 +86,33 @@ export async function POST(
         {
           compartmentOcid: ctx.ociAccount.compartmentOcid,
           vnicId,
+          cidrs,
           emit: ({ stage, message }: { stage: string; message: string }) => emit("progress", { stage, message }),
         },
       );
+
+      // DNS 同步屬附加動作：失敗只警告，不讓已成功的換 IP 變成失敗
+      let dns: { ok: boolean, record?: string, action?: string, error?: string } | null = null;
+      if (dnsRecord) {
+        emit("progress", { stage: "dns", message: `同步 Cloudflare DNS ${dnsRecord} → ${result.newIp}…` });
+        try {
+          const synced = await syncOciInstanceDns(env, dnsRecord, result.newIp, { proxied: dnsProxied });
+          dns = { ok: true, record: synced.record, action: synced.action };
+          emit("progress", { stage: "dns", message: `DNS 已${synced.action === "created" ? "建立" : "更新"}：${dnsRecord}` });
+        } catch (error) {
+          dns = { ok: false, record: dnsRecord, error: error instanceof Error ? error.message : String(error) };
+          emit("progress", { stage: "dns", message: `DNS 同步失敗：${dns.error}` });
+        }
+      }
+
       emit("progress", { stage: "done", message: `新公網 IP：${result.newIp}` });
       emit("result", {
         ok: true,
         ipAddress: result.newIp,
         previousIp: result.previousIp,
+        attempts: result.attempts,
+        cidrs,
+        dns,
         message: `已更換公網 IP：${result.previousIp || "（無）"} → ${result.newIp}`,
       });
       try {

@@ -42,6 +42,14 @@ export async function POST(request: Request): Promise<Response> {
   if (!availabilityDomain || availabilityDomain.length > 255) {
     return errorResponse(400, "Availability Domain 格式無效");
   }
+  // 目標 compartment（可選）：未提供時用帳號預設 compartment
+  const compartmentIdParam = typeof body.compartmentId === "string" ? body.compartmentId.trim() : "";
+  if (compartmentIdParam) {
+    const compartmentValidation = validateInput(compartmentIdParam, "ocid", "Compartment OCID");
+    if (!compartmentValidation.valid) {
+      return errorResponse(400, "Compartment OCID 格式無效");
+    }
+  }
   const shape = typeof body.shape === "string" ? body.shape.trim() : "";
   const shapeValidation = validateInput(shape, "shape", "Shape");
   if (!shapeValidation.valid) {
@@ -87,11 +95,12 @@ export async function POST(request: Request): Promise<Response> {
   // ─── 組 LaunchInstanceDetails 並送出 ────────────────────────
   try {
     const { account, ociAccount, privateKeyPem } = await resolveOciAccount(env, accountId || undefined, { region: region || undefined });
+    const targetCompartmentId = compartmentIdParam || ociAccount.compartmentOcid;
     const instance = await launchInstance(
       { account: ociAccount, privateKeyPem },
       {
         availabilityDomain,
-        compartmentId: ociAccount.compartmentOcid,
+        compartmentId: targetCompartmentId,
         displayName,
         shape,
         ...(shape.endsWith(".Flex") ? { shapeConfig: { ocpus, memoryInGBs } } : {}),
@@ -124,7 +133,7 @@ export async function POST(request: Request): Promise<Response> {
         for (let attempt = 0; attempt < 12 && !vnicInfo; attempt += 1) {
           vnicInfo = await getPrimaryVnic(
             { account: ociAccount, privateKeyPem },
-            { instanceId, compartmentOcid: ociAccount.compartmentOcid },
+            { instanceId, compartmentOcid: targetCompartmentId },
           );
           if (!vnicInfo) {
             await new Promise(resolve => setTimeout(resolve, 5_000));
@@ -136,7 +145,7 @@ export async function POST(request: Request): Promise<Response> {
         const v6Result = await enableInstanceIpv6(
           { account: ociAccount, privateKeyPem },
           {
-            compartmentOcid: ociAccount.compartmentOcid,
+            compartmentOcid: targetCompartmentId,
             vnicId: vnicInfo.vnicId,
             vnic: vnicInfo.vnic,
             emit: () => {},
@@ -163,6 +172,7 @@ export async function POST(request: Request): Promise<Response> {
           availability_domain: availabilityDomain,
           image: imageOcid,
           subnet: subnetOcid,
+          compartment: targetCompartmentId,
           boot_volume_gb: bootVolumeSizeInGBs,
           ocpus: ocpus ?? null,
           memory_gb: memoryInGBs ?? null,

@@ -57,6 +57,104 @@ export async function instanceAction(ctx, instanceId, action) {
 }
 
 /**
+ * 更新執行個體（改名/規格/標籤）。
+ * details 只帶要變更的欄位：displayName、shape、shapeConfig、freeformTags。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {string} instanceId
+ * @param {{ displayName?: string, shape?: string, shapeConfig?: { ocpus?: number, memoryInGBs?: number },
+ *   freeformTags?: Record<string, string> }} details
+ */
+export async function updateInstance(ctx, instanceId, details) {
+  return ociRequestJson({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "PUT",
+    path: `/20160918/instances/${encodeURIComponent(instanceId)}`,
+    body: details,
+  });
+}
+
+/**
+ * 列出 compartment 內的引導卷（分頁）。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {{ compartmentOcid?: string, page?: string | null }} [options]
+ * @returns {Promise<{ items: Array<any>, nextPage: string | null }>}
+ */
+export async function listBootVolumes(ctx, options = {}) {
+  const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
+  const query = { compartmentId };
+  if (options.page) query.page = options.page;
+  const response = await ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "GET",
+    path: "/20160918/bootVolumes",
+    query,
+  });
+  const items = await response.json();
+  return { items: Array.isArray(items) ? items : [], nextPage: response.headers.get("opc-next-page") };
+}
+
+/** 取得單一引導卷。 */
+export async function getBootVolume(ctx, bootVolumeId) {
+  return ociRequestJson({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "GET",
+    path: `/20160918/bootVolumes/${encodeURIComponent(bootVolumeId)}`,
+  });
+}
+
+/**
+ * 更新引導卷：擴容（sizeInGBs）與效能（vpusPerGB，10/20/30/40/50/60/70/80/90/100）。
+ * 只能擴不能縮；OCI 端會驗證。兩者皆可選，至少提供一個。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {string} bootVolumeId
+ * @param {{ sizeInGBs?: number, vpusPerGB?: number }} details
+ */
+export async function updateBootVolume(ctx, bootVolumeId, { sizeInGBs, vpusPerGB }) {
+  const body = {};
+  if (sizeInGBs !== undefined) body.sizeInGBs = sizeInGBs;
+  if (vpusPerGB !== undefined) body.vpusPerGB = vpusPerGB;
+  return ociRequestJson({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "PUT",
+    path: `/20160918/bootVolumes/${encodeURIComponent(bootVolumeId)}`,
+    body,
+  });
+}
+
+/** 刪除引導卷（未掛載才能刪；OCI 端驗證）。 */
+export async function deleteBootVolume(ctx, bootVolumeId) {
+  return ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "DELETE",
+    path: `/20160918/bootVolumes/${encodeURIComponent(bootVolumeId)}`,
+  });
+}
+
+/**
+ * 列出引導卷掛載（可依執行個體過濾）；用於標示引導卷屬於哪台機器。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {{ compartmentOcid?: string, instanceId?: string }} [options]
+ */
+export async function listBootVolumeAttachments(ctx, options = {}) {
+  const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
+  const query = { compartmentId };
+  if (options.instanceId) query.instanceId = options.instanceId;
+  const items = await ociRequestJson({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "GET",
+    path: "/20160918/bootVolumeAttachments",
+    query,
+  });
+  return Array.isArray(items) ? items : [];
+}
+
+/**
  * 終止（刪除）執行個體：DELETE /20160918/instances/{instanceId}。
  * @param {{ account: object, privateKeyPem: string }} ctx
  * @param {string} instanceId

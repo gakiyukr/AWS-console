@@ -26,11 +26,26 @@
   依平台分流（Lightsail 走 GetInstances／StartInstance／StopInstance／
   RebootInstance／DeleteInstance）；Lightsail 不支援「更換公網 IP」。
 - Oracle Cloud（OCI）整合：執行個體列表（即時 + 自訂別名）、五種電源操作
-  （含強制關機／重啟）、更換臨時公網 IP（v4）、一鍵 IPv6 開通（VCN /56 →
-  子網 /64 → 路由 → 安全清單 → VNIC 指派）、**一鍵換 IPv6**（刪除現有位址
-  重新指派，未開通時自動先開通）、一鍵防火牆（Security List 全開 + 主機
-  iptables 清理）、保留公網 IP 申請／綁定／釋放、建立執行個體（A1.Flex 上限、
-  shape 過濾映像）。多 OCI 帳號以 API 簽章金鑰（PEM 加密）管理。
+  （含強制關機／重啟）、更換臨時公網 IP（v4，可指定目標網段並自動重試）、
+  一鍵 IPv6 開通（VCN /56 → 子網 /64 → 路由 → 安全清單 → VNIC 指派）、
+  **一鍵換 IPv6**（刪除現有位址重新指派，未開通時自動先開通）、**關閉 IPv6**、
+  一鍵防火牆（Security List 全開 + 主機 iptables 清理）、保留公網 IP
+  申請／綁定／釋放、建立執行個體（A1.Flex 上限、shape 過濾映像、可選
+  Compartment／AD／子網）。多 OCI 帳號以 API 簽章金鑰（PEM 加密）管理。
+- OCI 執行個體設定：修改 Flex 規格（OCPU／記憶體）、修改顯示名稱、透過
+  Cloud Agent（Run Command）重置 root 密碼並啟用 SSH 密碼登入、引導卷
+  列表／擴容／調整 VPUs/GB／刪除未掛載卷。
+- OCI 網路管理（`/network`）：安全清單規則的細粒度 CRUD（入站／出站、
+  TCP／UDP／ICMP／all、埠範圍）、VCN 刪除（需先清空子網）。
+- OCI 換 IP 後可同步 Cloudflare DNS（完整 FQDN；域名需先在「設定 → DDNS」
+  登錄，沿用其加密 Token 與 DNS-only/TTL 慣例）。
+- OCI 租戶管理（`/tenant`）：IAM 使用者列表／建立（可加入 Administrators）／
+  編輯／刪除、重置控制台登入密碼（一次性顯示）、清除使用者 API Key、
+  套餐偵測（FREE_TIER／PAYG，需 OSP Gateway 權限）、域級設定（密碼過期
+  策略含永不過期、域通知收件人）。
+- OCI 監控（`/observability`）：單 VNIC 入站／出站流量時間序列與月度合計
+  （Monitoring `oci_vcn`）、成本分析（Usage API，按天／月、按服務／區間／
+  SKU）、配額查詢（Limits：上限／已用／剩餘）。
 - 建立及初始化 AWS Wavelength Zone 所需的子網、Carrier Gateway、路由表與安全群組。
 - 五種 IP 場景兩朵雲全覆蓋：①部署時只開 v4（預設）②部署時開 v4+v6
   （EC2 checkbox／Lightsail 雙棧／OCI 建立後自動開通）③既有機器一鍵加 v6
@@ -56,6 +71,9 @@ next-app/
 │   ├── wavelength/      # 舊網址轉址到 /ec2/new/wavelength
 │   ├── instances/       # OCI 執行個體總覽（9 操作）；new/ 為建立表單
 │   ├── reserved-ips/    # OCI 保留公網 IP 管理
+│   ├── network/         # OCI 網路（安全清單規則 CRUD、VCN 刪除）
+│   ├── tenant/          # OCI 租戶（IAM 使用者、域設定、套餐偵測）
+│   ├── observability/   # OCI 監控（流量、成本、配額）
 │   ├── accounts/        # AWS／OCI 帳號管理（分頁）
 │   ├── logs/            # 稽核日誌
 │   ├── share/           # 分享連結管理（對外一鍵換 IP）
@@ -257,6 +275,28 @@ Allow group <group> to manage virtual-network-family in compartment <compartment
 Allow group <group> to read instance-agent-family in compartment <compartment>
 ```
 
+新增的 OCI 網路面、租戶與監控功能另需（管理介面逐項 fail-soft，缺權限的功能會顯示原錯誤）：
+
+```
+Allow group <group> to manage security-lists in compartment <compartment>
+Allow group <group> to manage vcns in compartment <compartment>
+Allow group <group> to manage subnets in compartment <compartment>
+Allow group <group> to manage users in tenancy
+Allow group <group> to manage groups in tenancy
+Allow group <group> to inspect limits in tenancy
+Allow group <group> to read metrics in compartment <compartment>
+Allow group <group> to read usage-reports in tenancy
+Allow group <group> to inspect subscriptions in tenancy
+```
+
+- `read metrics`：流量統計（Monitoring `oci_vcn`）。
+- `read usage-reports`：成本分析（Usage API）。
+- `inspect limits`：配額查詢。
+- `inspect subscriptions`：套餐偵測（OSP Gateway）；無權限時「偵測套餐」回 409，屬正常。
+- `manage users／groups`：IAM 使用者管理與清除 API Key。
+- 密碼過期策略與域通知收件人屬 Identity Domain 域級設定，需 API Key 所屬使用者
+  具備域管理權限，否則「域設定」卡片顯示提示（不影響使用者列表）。
+
 - `manage instance-family`：執行個體列表／電源／建機／終止。
 - `manage virtual-network-family`：VNIC、公網 IP 交換、IPv6 開通、Security List。
 - `read instance-agent-family`：主機防火牆清理的 Run Command（需執行個體已啟用
@@ -363,6 +403,33 @@ Allow group <group> to read instance-agent-family in compartment <compartment>
 所有 `/api` 端點（SSO 登入流程、session 查詢與 `/api/share/:token/*` 公開
 分享端點除外）都要求有效登入 session，且 session 內 email 必須在允許清單中。
 
+### OCI 擴充端點（A–D）
+
+- `PATCH /api/instances/:id/name`：修改 OCI 顯示名稱。
+- `PATCH /api/instances/:id/spec`：Flex shape 調整 OCPU／記憶體（未帶欄位沿用現值）。
+- `POST /api/instances/:id/root-password`：Cloud Agent 重置 root 密碼（SSE；需 Run Command 外掛）。
+- `DELETE /api/instances/:id/ipv6`：刪除主要 VNIC 全部 IPv6 位址。
+- `POST /api/instances/:id/dns`：把目前公網 IP 同步到 Cloudflare 記錄（域名需已登錄 DDNS）。
+- `POST /api/instances/:id/reboot-ip`：既有換 IP 端點；body 新增可選
+  `cidrs`（最多 10 條，重試至多 8 次直到命中）、`dnsRecord`、`dnsProxied`。
+- `GET /api/instances/oci-cidrs?region=`：OCI 官方公網 IP 網段清單（1 小時快取）。
+- `GET /api/boot-volumes`、`PATCH/DELETE /api/boot-volumes/:id`：引導卷列表、擴容／
+  VPUs、刪除（掛載中拒絕）。
+- `GET /api/network/security-lists`、`POST/DELETE /api/network/security-lists/:id/rules`：
+  安全清單與規則 CRUD（DELETE 以 `{direction,index}` 指定）。
+- `GET /api/network/vcns`、`DELETE /api/network/vcns/:id`、`DELETE /api/network/subnets/:id`。
+- `GET /api/oci-accounts/:id/tenant`：tenancy 概覽＋IAM 使用者＋訂閱區域。
+- `POST /api/oci-accounts/:id/iam/users`、`POST /api/oci-accounts/:id/iam/users/:uid/action`：
+  建立使用者與 `update`／`delete`／`resetPassword`／`clearApiKeys` 操作
+  （resetPassword 的一次性密碼只出現在該次回應）。
+- `GET /api/oci-accounts/:id/iam/settings`、`POST .../password-expiry`、
+  `POST .../notification-recipients`：域級設定。
+- `POST /api/oci-accounts/:id/plan-type`：偵測並快取套餐（寫入 `oci_accounts.plan_type`）。
+- `GET /api/oci-accounts/:id/vnics?instance_id=`、`GET .../traffic`、`GET .../traffic/summary`：
+  流量查詢（單 VNIC 時間序列與月度合計）。
+- `GET /api/oci-accounts/:id/cost`：成本分析（`start`／`end`／`granularity`／`report_type`）。
+- `GET /api/oci-accounts/:id/limits?service=`：配額查詢（上限／已用／剩餘）。
+
 ## 部署登入憑證
 
 四條部署流程（一般 EC2、Wavelength EC2、WL + forwarder、既有 WL 附加
@@ -415,6 +482,7 @@ migrations 位於 `server/db/migrations`，由 `wrangler.jsonc` 的 `migrations_
 - `0019_ddns_multi_domains.sql`：DDNS 改為多域名（`ddns_domains`）＋前綴綁定
   （`ddns_bindings`，`UNIQUE(domain_id, prefix)`）；舊單列設定與
   `machines.ddns_hostname` 自動遷移後移除舊表／舊欄。
+- `0023_oci_plan_type.sql`：OCI 帳號套餐識別欄位（`plan_type`，由「偵測套餐」寫入）。
 - `0021_oci_account_regions.sql`：OCI 帳號已訂閱區域快取表（`oci_account_regions`），
   儲存 `region` identifier 與 `region_key`（如 `FRA`），供單帳號多區域列表
   與依 OCID 反推區域使用。
@@ -426,6 +494,17 @@ migrations 位於 `server/db/migrations`，由 `wrangler.jsonc` 的 `migrations_
 - **OpenNext minimal mode**：`wrangler.jsonc` 設 `NEXT_PRIVATE_MINIMAL_MODE=1`，繞過 opennextjs-cloudflare #1232 的 `getMiddlewareManifest()` 問題（本專案不用 Next middleware，守衛在 layout 實作）。
 - **生產錯誤觀測**：`src/instrumentation.ts` 的 `onRequestError` hook 會把被 Next 遮蔽的 RSC 錯誤（digest／stack）寫入 console，搭配 `wrangler.jsonc` 的 `observability.enabled` 可在 Cloudflare Dashboard 的 Workers Logs 查得。
 - **`cloudflare:sockets` 需間接 import**：`proxy.js` 以 `new Function("specifier", "return import(specifier)")` 間接取得 `cloudflare:sockets`——webpack／OpenNext esbuild／Turbopack 都會嘗試解析此自訂 scheme 而失敗，間接層讓字面路徑不存在於任何編譯產物。修改代理相關程式碼時請維持此模式，勿改回字面動態 import。
+
+- **OCI API 呼叫日誌**：`oci-request.js` 每次簽章呼叫輸出一行
+  `[OCI_CALL] {json}`（service／method／path／status／durationMs／accountId）。
+  搭配 `observability.enabled` 可在 Cloudflare Dashboard → Workers Logs 以
+  `[OCI_CALL]` 篩選；不記錄 query/body，避免機密外洩。
+- **CIDR 換 IP 的重試成本**：指定網段時最多重建 8 次臨時公網 IP，每次約 2–4 個
+  子請求；免費方案單次呼叫 50 子請求上限下仍安全，但耗時較長（每次重建間隔
+  1.2 秒）。建議網段不要太窄。
+- **root 密碼重置需 Cloud Agent**：走 Compute Instance Run Command；執行個體
+  必須 RUNNING 且已啟用 Run Command 外掛（與主機防火牆清理相同前提）。
+  密碼只存在於該次指令內容，不寫入 D1、日誌或稽核記錄。
 
 ## 執行期限制
 

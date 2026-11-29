@@ -108,6 +108,83 @@ echo "==> [oci-console] 主機端 iptables REJECT 規則清理完畢。"
 }
 
 /**
+ * 產生主機端設定 root 密碼並啟用密碼登入的 Shell 腳本。
+ * 密碼僅存在此次指令內容中，不寫入日誌或 D1。
+ */
+export function buildSetRootPasswordScript(password) {
+  const pwd = String(password ?? "");
+  if (!/^[A-Za-z0-9!@#$%^&*._+-]{8,64}$/.test(pwd)) {
+    throw new OciApiError("root 密碼只允許字母、數字與 !@#$%^&*._+-，長度 8-64", 400);
+  }
+  return `#!/bin/bash
+set -u
+
+echo "==> [oci-console] 設定 root 密碼與 SSH 密碼登入..."
+
+# 權限判定：ocarun 執行時優先使用 sudo -n（非交談式，避免掛起等待密碼）
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+elif command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo -n"
+else
+  SUDO=""
+fi
+
+# 1. 設定 root 密碼（chpasswd 不落歷史檔）
+printf 'root:%s\\n' '${pwd}' | $SUDO chpasswd
+if [ $? -ne 0 ]; then
+  echo "設定 root 密碼失敗" >&2
+  exit 1
+fi
+
+# 2. 允許 root 以密碼登入
+SSHD_CONFIG=/etc/ssh/sshd_config
+if [ -f "$SSHD_CONFIG" ]; then
+  $SUDO sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' "$SSHD_CONFIG" || true
+  $SUDO sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' "$SSHD_CONFIG" || true
+  grep -q '^PermitRootLogin' "$SSHD_CONFIG" || echo 'PermitRootLogin yes' | $SUDO tee -a "$SSHD_CONFIG" >/dev/null
+  grep -q '^PasswordAuthentication' "$SSHD_CONFIG" || echo 'PasswordAuthentication yes' | $SUDO tee -a "$SSHD_CONFIG" >/dev/null
+  if command -v systemctl >/dev/null 2>&1; then
+    $SUDO systemctl restart sshd 2>/dev/null || $SUDO systemctl restart ssh 2>/dev/null || true
+  else
+    $SUDO service sshd restart 2>/dev/null || $SUDO service ssh restart 2>/dev/null || true
+  fi
+fi
+
+echo "==> [oci-console] root 密碼已更新。"
+`;
+}
+
+/**
+ * 透過 Cloud Agent Run Command 重置執行個體 root 密碼。
+ * 需執行個體已啟用 Oracle Cloud Agent 的 Compute Instance Run Command 外掛。
+ */
+export async function setInstanceRootPassword(ctx, {
+  instanceId,
+  compartmentOcid,
+  password,
+  emit,
+  timeoutSeconds = 60,
+}) {
+  emit?.({ stage: "agent-submit", message: "產生設定腳本並向 Oracle Cloud Agent 下發指令…" });
+  const scriptText = buildSetRootPasswordScript(password);
+  const command = await createInstanceAgentCommand(ctx, {
+    instanceId,
+    compartmentOcid,
+    scriptText,
+    displayName: `set-root-password-${Date.now().toString(36)}`,
+    timeoutSeconds,
+  });
+  const commandId = String(command?.id || "");
+  if (!commandId) {
+    throw new OciApiError("建立 Cloud Agent 指令失敗：未回傳指令 OCID", 500);
+  }
+  emit?.({ stage: "agent-exec", message: "指令已下發至 Cloud Agent，等待主機端回報…" });
+  const result = await pollCommandExecution(ctx, { commandId, instanceId, emit });
+  return { ok: true, commandId, output: result.output };
+}
+
+/**
  * 建立並下發 Instance Agent 指令（Run Command）。
  * @param {{ account: object, privateKeyPem: string }} ctx
  * @param {{

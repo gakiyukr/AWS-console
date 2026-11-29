@@ -1,8 +1,9 @@
 // OCI Network 呼叫：VNIC／公網 IP／IPv6 開通／Security List 防火牆。
 // 長操作函式接受 emit（progress 事件推送）回呼，供 SSE 路由回報進度；
 // 冪等性：每步先查詢確認，已完成的步驟直接跳過。
-import { ociRequestJson } from "./oci-request.js";
+import { ociRequestJson, ociSignedFetch } from "./oci-request.js";
 import { OciApiError } from "./oci-error.js";
+import { ipInCidrs } from "./oci-cidr.js";
 
 function request(ctx) {
   return (options) => ociRequestJson({ ...options, account: ctx.account, privateKeyPem: ctx.privateKeyPem });
@@ -49,10 +50,11 @@ export async function getPrimaryPrivateIpId(ctx, vnicId) {
 /**
  * 刪除臨時公網 IP 並重建（同 private IP），取得新位址。
  * Reserved public IP 一律不動（刪除即是真釋放），以錯誤回絕。
+ * cidrs 非空時要求新位址落在任一 CIDR 內，不符就刪掉重建（至多 8 次）。
  * @param {(progress: {stage: string, message: string}) => void} [emit] SSE 進度推送
- * @returns {Promise<{ previousIp: string | null, newIp: string, deleted: boolean }>}
+ * @returns {Promise<{ previousIp: string | null, newIp: string, deleted: boolean, attempts: number }>}
  */
-export async function rotateEphemeralPublicIp(ctx, { compartmentOcid, vnicId, emit }) {
+export async function rotateEphemeralPublicIp(ctx, { compartmentOcid, vnicId, emit, cidrs = [] }) {
   const api = request(ctx);
 
   const privateIpId = await getPrimaryPrivateIpId(ctx, vnicId);
@@ -88,21 +90,47 @@ export async function rotateEphemeralPublicIp(ctx, { compartmentOcid, vnicId, em
     await api({ method: "DELETE", path: `/20160918/publicIps/${encodeURIComponent(existing.id)}` });
   }
 
-  emit?.({ stage: "create", message: "配置新的臨時公網 IP…" });
-  const created = await api({
-    method: "POST",
-    path: "/20160918/publicIps",
-    body: {
-      compartmentId: compartmentOcid,
-      lifetime: "EPHEMERAL",
-      privateIpId,
-    },
-  });
-  const newIp = String(created?.ipAddress || "");
-  if (!newIp) {
-    throw new OciApiError("OCI 未回傳新的公網 IP 位址", 502);
+  const targetCidrs = Array.isArray(cidrs) ? cidrs.filter(Boolean).slice(0, 10) : [];
+  const maxAttempts = targetCidrs.length > 0 ? 8 : 1;
+  let lastIp = "";
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    emit?.({
+      stage: "create",
+      message: attempt > 1
+        ? `配置新的臨時公網 IP（第 ${attempt}/${maxAttempts} 次，目標網段）…`
+        : "配置新的臨時公網 IP…",
+    });
+    const created = await api({
+      method: "POST",
+      path: "/20160918/publicIps",
+      body: {
+        compartmentId: compartmentOcid,
+        lifetime: "EPHEMERAL",
+        privateIpId,
+      },
+    });
+    const newIp = String(created?.ipAddress || "");
+    if (!newIp) {
+      throw new OciApiError("OCI 未回傳新的公網 IP 位址", 502);
+    }
+    lastIp = newIp;
+    if (ipInCidrs(newIp, targetCidrs)) {
+      return { previousIp, newIp, deleted: Boolean(existing?.id), attempts: attempt };
+    }
+    emit?.({
+      stage: "retry",
+      message: `新 IP ${newIp} 不在指定網段內，重新配置…`,
+    });
+    if (created?.id) {
+      await api({ method: "DELETE", path: `/20160918/publicIps/${encodeURIComponent(created.id)}` });
+      // 等待 OCI 釋放位址後再建立，避免 getByPrivateIpId 仍讀到舊資源
+      await new Promise(resolve => setTimeout(resolve, 1200));
+    }
   }
-  return { previousIp, newIp, deleted: Boolean(existing?.id) };
+  throw new OciApiError(
+    `重試 ${maxAttempts} 次仍未分配到指定網段（最後一次：${lastIp || "無"}）。可放寬網段或稍後再試。`,
+    502,
+  );
 }
 
 // ─── IPv6 開通 ──────────────────────────────────────────────
@@ -703,4 +731,324 @@ export async function initializeNetwork(ctx, options) {
 
   emit({ stage: "done", message: "網路初始化完成" });
   return { vcnId, subnetId, securityListId, warnings };
+}
+
+// ─── 安全清單規則管理（B：細粒度 CRUD）──────────────────────
+
+/**
+ * 把使用者輸入的規則轉為 OCI SecurityRule 形態。
+ * protocol：6/tcp、17/udp、1/icmp、all。
+ * @param {{ protocol?: string, cidr?: string, portMin?: number, portMax?: number,
+ *   icmpType?: number, icmpCode?: number, description?: string, stateless?: boolean }} input
+ * @param {"ingress" | "egress"} direction
+ */
+export function buildSecurityRule(input, direction) {
+  const raw = String(input?.protocol || "").toLowerCase();
+  const protocol = raw === "tcp" || raw === "6" ? "6"
+    : raw === "udp" || raw === "17" ? "17"
+    : raw === "icmp" || raw === "1" ? "1"
+    : raw === "all" || raw === "0" || raw === "" ? "all"
+    : "";
+  if (!protocol) {
+    throw new OciApiError("協議無效（可用 tcp/udp/icmp/all）", 400);
+  }
+  const cidr = String(input?.cidr || "").trim();
+  if (!/^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(cidr)) {
+    throw new OciApiError("來源/目標 CIDR 格式無效", 400);
+  }
+
+  const rule = { protocol };
+  if (input?.description) {
+    rule.description = String(input.description).slice(0, 255);
+  }
+  if (input?.stateless) {
+    rule.isStateless = true;
+  }
+
+  if (protocol === "6" || protocol === "17") {
+    const min = Number(input?.portMin ?? input?.portMax ?? 0);
+    const max = Number(input?.portMax ?? input?.portMin ?? 65535);
+    if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || max > 65535 || min > max) {
+      throw new OciApiError("埠範圍無效（0-65535，起始不得大於結束）", 400);
+    }
+    const options = { destinationPortRange: { min, max } };
+    if (protocol === "6") rule.tcpOptions = options;
+    else rule.udpOptions = options;
+  } else if (protocol === "1") {
+    const type = Number(input?.icmpType ?? 3);
+    const code = Number(input?.icmpCode ?? 4);
+    if (!Number.isInteger(type) || !Number.isInteger(code)) {
+      throw new OciApiError("ICMP type/code 無效", 400);
+    }
+    rule.icmpOptions = { type, code };
+  }
+
+  if (direction === "ingress") {
+    rule.source = cidr;
+    rule.sourceType = "CIDR_BLOCK";
+  } else {
+    rule.destination = cidr;
+    rule.destinationType = "CIDR_BLOCK";
+  }
+  return rule;
+}
+
+/** 規則比對鍵：方向 + 協議 + CIDR + 埠範圍/ICMP，用於去重。 */
+export function securityRuleKey(rule) {
+  const direction = rule?.source !== undefined ? "in" : "out";
+  const endpoint = String(rule?.source ?? rule?.destination ?? "");
+  const portRange = rule?.tcpOptions?.destinationPortRange || rule?.udpOptions?.destinationPortRange;
+  const ports = portRange ? `ports:${portRange.min ?? 0}-${portRange.max ?? 65535}` : "";
+  const icmp = rule?.icmpOptions ? `icmp:${rule.icmpOptions.type ?? "*"}:${rule.icmpOptions.code ?? "*"}` : "";
+  return `${String(rule?.protocol || "")}|${endpoint}|${direction}|${ports}|${icmp}`;
+}
+
+/** 列出 compartment 內的安全清單（分頁）。 */
+export async function listSecurityLists(ctx, options = {}) {
+  const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
+  const query = { compartmentId };
+  if (options.vcnId) query.vcnId = options.vcnId;
+  if (options.page) query.page = options.page;
+  const response = await ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "GET",
+    path: "/20160918/securityLists",
+    query,
+  });
+  const items = await response.json();
+  return {
+    items: Array.isArray(items) ? items : [],
+    nextPage: response.headers.get("opc-next-page"),
+  };
+}
+
+/** 取得單一安全清單（含規則）。 */
+export async function getSecurityList(ctx, securityListId) {
+  return request(ctx)({
+    method: "GET",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+  });
+}
+
+/**
+ * 全量替換安全清單規則（未提供的方向沿用現值）。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {string} securityListId
+ * @param {{ ingress?: Array<any>, egress?: Array<any> }} rules
+ */
+export async function updateSecurityListRules(ctx, securityListId, rules) {
+  const api = request(ctx);
+  const current = await api({
+    method: "GET",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+  });
+  const body = {
+    ingressSecurityRules: Array.isArray(rules?.ingress)
+      ? rules.ingress
+      : (Array.isArray(current?.ingressSecurityRules) ? current.ingressSecurityRules : []),
+    egressSecurityRules: Array.isArray(rules?.egress)
+      ? rules.egress
+      : (Array.isArray(current?.egressSecurityRules) ? current.egressSecurityRules : []),
+  };
+  return api({
+    method: "PUT",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+    body,
+  });
+}
+
+/**
+ * 新增單條規則（重複規則直接視為已存在，回 added:false）。
+ */
+export async function addSecurityRule(ctx, securityListId, input) {
+  const api = request(ctx);
+  const current = await api({
+    method: "GET",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+  });
+  if (!current) {
+    throw new OciApiError("安全清單不存在", 404);
+  }
+  const direction = input?.direction === "egress" ? "egress" : "ingress";
+  const rule = buildSecurityRule(input, direction);
+  const list = direction === "ingress"
+    ? (Array.isArray(current.ingressSecurityRules) ? current.ingressSecurityRules : [])
+    : (Array.isArray(current.egressSecurityRules) ? current.egressSecurityRules : []);
+  if (list.some(existing => securityRuleKey(existing) === securityRuleKey(rule))) {
+    return { added: false };
+  }
+  const next = [...list, rule];
+  await api({
+    method: "PUT",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+    body: direction === "ingress"
+      ? {
+        egressSecurityRules: Array.isArray(current.egressSecurityRules) ? current.egressSecurityRules : [],
+        ingressSecurityRules: next,
+      }
+      : {
+        egressSecurityRules: next,
+        ingressSecurityRules: Array.isArray(current.ingressSecurityRules) ? current.ingressSecurityRules : [],
+      },
+  });
+  return { added: true };
+}
+
+/** 依索引刪除單條規則（索引以 OCI 回傳順序為準）。 */
+export async function removeSecurityRuleByIndex(ctx, securityListId, direction, index) {
+  const api = request(ctx);
+  const current = await api({
+    method: "GET",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+  });
+  if (!current) {
+    throw new OciApiError("安全清單不存在", 404);
+  }
+  const ingress = Array.isArray(current.ingressSecurityRules) ? [...current.ingressSecurityRules] : [];
+  const egress = Array.isArray(current.egressSecurityRules) ? [...current.egressSecurityRules] : [];
+  const target = direction === "egress" ? egress : ingress;
+  if (!Number.isInteger(index) || index < 0 || index >= target.length) {
+    throw new OciApiError("規則索引不存在", 400);
+  }
+  target.splice(index, 1);
+  await api({
+    method: "PUT",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+    body: { ingressSecurityRules: ingress, egressSecurityRules: egress },
+  });
+}
+
+/**
+ * 規則視圖（給前端顯示）：把 OCI 規則轉成扁平欄位。
+ * @param {any} rule
+ * @param {"ingress" | "egress"} direction
+ */
+export function toSecurityRuleView(rule, direction) {
+  const portRange = rule?.tcpOptions?.destinationPortRange || rule?.udpOptions?.destinationPortRange;
+  return {
+    protocol: String(rule?.protocol ?? ""),
+    source: rule?.source ? String(rule.source) : "",
+    destination: rule?.destination ? String(rule.destination) : "",
+    portMin: portRange?.min ?? null,
+    portMax: portRange?.max ?? null,
+    icmpType: rule?.icmpOptions?.type ?? null,
+    icmpCode: rule?.icmpOptions?.code ?? null,
+    description: String(rule?.description || ""),
+    stateless: rule?.isStateless === true,
+    direction,
+  };
+}
+
+// ─── VCN／子網管理（B：刪除）───────────────────────────────
+
+/** 列出 compartment 內的 VCN（分頁）。 */
+export async function listVcns(ctx, options = {}) {
+  const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
+  const query = { compartmentId };
+  if (options.page) query.page = options.page;
+  const response = await ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "GET",
+    path: "/20160918/vcns",
+    query,
+  });
+  const items = await response.json();
+  return {
+    items: Array.isArray(items) ? items : [],
+    nextPage: response.headers.get("opc-next-page"),
+  };
+}
+
+/** 列出子網（可依 VCN 過濾）。 */
+export async function listSubnets(ctx, options = {}) {
+  const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
+  const query = { compartmentId };
+  if (options.vcnId) query.vcnId = options.vcnId;
+  if (options.page) query.page = options.page;
+  const response = await ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "GET",
+    path: "/20160918/subnets",
+    query,
+  });
+  const items = await response.json();
+  return {
+    items: Array.isArray(items) ? items : [],
+    nextPage: response.headers.get("opc-next-page"),
+  };
+}
+
+/** 刪除 VCN（仍有子網時 OCI 會拒絕，錯誤原文上拋）。 */
+export async function deleteVcn(ctx, vcnId) {
+  return ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "DELETE",
+    path: `/20160918/vcns/${encodeURIComponent(vcnId)}`,
+  });
+}
+
+/** 刪除子網（仍有 VNIC 時 OCI 會拒絕）。 */
+export async function deleteSubnet(ctx, subnetId) {
+  return ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "DELETE",
+    path: `/20160918/subnets/${encodeURIComponent(subnetId)}`,
+  });
+}
+
+// ─── IPv6 關閉 ─────────────────────────────────────────────
+
+/** 列出 VNIC 的 IPv6 資源。 */
+export async function listIpv6s(ctx, { vnicId }) {
+  const items = await request(ctx)({
+    method: "GET",
+    path: "/20160918/ipv6s",
+    query: { vnicId, scope: "REGION" },
+  });
+  return Array.isArray(items) ? items : [];
+}
+
+/** 刪除單一 IPv6 資源。 */
+export async function deleteIpv6(ctx, ipv6Id) {
+  return ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "DELETE",
+    path: `/20160918/ipv6s/${encodeURIComponent(ipv6Id)}`,
+  });
+}
+
+/**
+ * 關閉執行個體主要 VNIC 的全部 IPv6 位址。
+ * 先列再刪，最後輪詢確認清空（OCI 刪除為非同步）。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {{ vnicId: string, emit?: (progress: { stage: string, message: string }) => void }} options
+ * @returns {Promise<{ removed: number, addresses: string[] }>}
+ */
+export async function disableInstanceIpv6(ctx, { vnicId, emit }) {
+  const api = request(ctx);
+  emit?.({ stage: "list", message: "查詢現有 IPv6 位址…" });
+  const before = await listIpv6s(ctx, { vnicId });
+  const addresses = before.map(item => String(item?.ipAddress || "")).filter(Boolean);
+  if (before.length === 0) {
+    return { removed: 0, addresses: [] };
+  }
+  emit?.({ stage: "delete", message: `刪除 ${before.length} 個 IPv6 位址…` });
+  for (const item of before) {
+    if (item?.id) {
+      await api({ method: "DELETE", path: `/20160918/ipv6s/${encodeURIComponent(item.id)}` });
+    }
+  }
+  emit?.({ stage: "done", message: "等待 OCI 完成刪除…" });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const left = await listIpv6s(ctx, { vnicId });
+    if (left.length === 0) break;
+    await new Promise(resolve => setTimeout(resolve, 1200));
+  }
+  return { removed: before.length, addresses };
 }

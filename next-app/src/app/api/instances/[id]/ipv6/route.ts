@@ -2,12 +2,12 @@
 // 完整開通：VCN /56 → 子網 /64 → IGW ::/0 路由 → 安全清單（§6.4 合併）→
 // VNIC 指派。冪等；IPv6 於 VCN／子網層級開通後無法關閉（前端須明示）。
 // body: { accountId? }
-import { errorResponse, readJsonBody, sseResponse, toHttpError } from "@/server/utils/http.js";
+import { errorResponse, jsonResponse, readJsonBody, sseResponse, toHttpError } from "@/server/utils/http.js";
 import { validateInput } from "@/server/utils/validate.js";
 import { resolveOciAccount } from "@/server/utils/oci-account.js";
 import { resolveInstanceContext } from "@/server/utils/oci-regions.js";
 import { getInstance } from "@/server/utils/oci-compute.js";
-import { enableInstanceIpv6, getPrimaryVnic } from "@/server/utils/oci-network.js";
+import { disableInstanceIpv6, enableInstanceIpv6, getPrimaryVnic } from "@/server/utils/oci-network.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { appendOperationLog } from "@/server/utils/db.js";
 import { getEnv } from "@/server/env";
@@ -108,4 +108,64 @@ export async function POST(
       }
     }
   });
+}
+
+// DELETE /api/instances/[id]/ipv6：關閉執行個體主要 VNIC 的全部 IPv6 位址。
+// 只刪除 VNIC 層 IPv6，公網 IPv4 與 VCN／子網 CIDR 不受影響。
+// body: { accountId?, region? }
+export async function DELETE(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> },
+): Promise<Response> {
+  const denied = await requireApiSession(request);
+  if (denied) return denied;
+  const env = await getEnv();
+  const { id } = await params;
+  const idValidation = validateInput(id, "instanceOcid", "執行個體 OCID");
+  if (!idValidation.valid) {
+    return errorResponse(400, idValidation.error);
+  }
+  const body = /** @type {Record<string, unknown>} */ (await readJsonBody(request)) ?? {};
+  const accountId = typeof body.accountId === "string" || typeof body.accountId === "number"
+    ? String(body.accountId)
+    : "";
+  const region = typeof body.region === "string" ? body.region.trim() : "";
+
+  try {
+    const resolved = await resolveOciAccount(env, accountId || undefined, { region: region || undefined });
+    const instanceCtx = await resolveInstanceContext(env, resolved, id, region);
+    const instance = await getInstance(instanceCtx, id);
+    const displayName = String(instance?.displayName || "");
+    const vnicInfo = await getPrimaryVnic(instanceCtx, {
+      instanceId: id,
+      compartmentOcid: instanceCtx.account.compartmentOcid,
+    });
+    if (!vnicInfo) {
+      return errorResponse(409, "此執行個體沒有附加的 VNIC。");
+    }
+    const result = await disableInstanceIpv6(
+      { account: instanceCtx.account, privateKeyPem: instanceCtx.privateKeyPem },
+      { vnicId: vnicInfo.vnicId },
+    );
+    try {
+      await appendOperationLog(env.DB, {
+        action: "disable-ipv6",
+        ociAccountId: Number(instanceCtx.account.id),
+        instanceId: id,
+        displayName,
+        region: instanceCtx.region,
+        status: "success",
+        detail: { removed: result.removed, addresses: result.addresses },
+      });
+    } catch {
+      // 稽核日誌失敗不影響操作結果
+    }
+    return jsonResponse({ ok: true, removed: result.removed, addresses: result.addresses });
+  } catch (error) {
+    const httpError = toHttpError(error);
+    return errorResponse(
+      httpError.status,
+      httpError.status === 500 ? ociFailureMessage(error) : httpError.body.error,
+    );
+  }
 }

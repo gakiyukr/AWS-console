@@ -2,8 +2,10 @@
 
 import { Button } from "@heroui/react/button";
 import {
+  Activity,
   CloudCog,
   Cpu,
+  Globe2,
   KeyRound,
   LayoutDashboard,
   Menu,
@@ -12,6 +14,7 @@ import {
   Server,
   Settings,
   Share2,
+  Users,
   X,
   Zap,
 } from "lucide-react";
@@ -25,7 +28,10 @@ const navigation = [
   { href: "/ec2", label: "AWS EC2", icon: Server },
   { href: "/lightsail", label: "AWS Lightsail", icon: Zap },
   { href: "/instances", label: "OCI 執行個體", icon: Cpu },
-  { href: "/reserved-ips", label: "OCI 保留 IP", icon: Network },
+  { href: "/network", label: "OCI 網路", icon: Network },
+  { href: "/tenant", label: "OCI 租戶", icon: Users },
+  { href: "/observability", label: "OCI 監控", icon: Activity },
+  { href: "/reserved-ips", label: "OCI 保留 IP", icon: Globe2 },
   { href: "/logs", label: "操作日誌", icon: ScrollText },
   { href: "/accounts", label: "帳號管理", icon: KeyRound },
   { href: "/share", label: "分享連結", icon: Share2 },

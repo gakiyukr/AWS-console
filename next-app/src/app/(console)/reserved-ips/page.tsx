@@ -37,6 +37,19 @@ interface SubscribedRegionOption {
   status: string
 }
 
+interface OciInstanceOption {
+  id: string
+  displayName: string
+  region?: string
+}
+
+interface VnicOption {
+  vnicId: string
+  displayName: string
+  publicIp: string
+  privateIpId: string | null
+}
+
 interface ReservedIpRow {
   id: string
   ipAddress: string
@@ -64,6 +77,12 @@ export default function ReservedIpsPage() {
   const [createName, setCreateName] = useState("");
   const [createRegion, setCreateRegion] = useState("");
   const [creating, setCreating] = useState(false);
+  // 執行個體選擇（申請／綁定時自動解析主要 private IP）
+  const [instances, setInstances] = useState<OciInstanceOption[]>([]);
+  const [createInstanceId, setCreateInstanceId] = useState("");
+  const [createPrivateIpId, setCreatePrivateIpId] = useState("");
+  const [attachInstanceId, setAttachInstanceId] = useState("");
+  const [resolvingPrivateIp, setResolvingPrivateIp] = useState(false);
 
   // 綁定對話框狀態
   const [attachTarget, setAttachTarget] = useState<ReservedIpRow | null>(null);
@@ -110,6 +129,49 @@ export default function ReservedIpsPage() {
     }
   }, []);
 
+  const loadInstances = useCallback(async (targetAccountId: string) => {
+    if (!targetAccountId) {
+      setInstances([]);
+      return [];
+    }
+    try {
+      const response = await fetch(`/api/instances?account_id=${encodeURIComponent(targetAccountId)}`);
+      if (!response.ok) {
+        setInstances([]);
+        return [];
+      }
+      const payload = await readJson<{ instances: OciInstanceOption[] }>(response);
+      setInstances(payload.instances);
+      return payload.instances;
+    } catch {
+      setInstances([]);
+      return [];
+    }
+  }, []);
+
+  /** 選定執行個體後取得其主要 private IP OCID（保留 IP 綁定必要欄位）。 */
+  async function resolvePrivateIpId(instanceIdValue: string, targetRegion: string): Promise<string> {
+    if (!instanceIdValue) return "";
+    setResolvingPrivateIp(true);
+    try {
+      const query = new URLSearchParams({ instance_id: instanceIdValue });
+      if (targetRegion) query.set("region", targetRegion);
+      const response = await fetch(`/api/oci-accounts/${accountId}/vnics?${query.toString()}`);
+      if (!response.ok) throw new Error(await readError(response));
+      const payload = await readJson<{ items: VnicOption[] }>(response);
+      const privateIpId = payload.items[0]?.privateIpId || "";
+      if (!privateIpId) {
+        toastDanger("此執行個體沒有可用的主要 private IP");
+      }
+      return privateIpId;
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "取得 private IP 失敗");
+      return "";
+    } finally {
+      setResolvingPrivateIp(false);
+    }
+  }
+
   const loadReservedIps = useCallback(async (targetAccountId: string, filterRegion: string | null = null) => {
     setLoading(true);
     try {
@@ -146,7 +208,7 @@ export default function ReservedIpsPage() {
         regionFilterRef.current = "";
         await loadSubscribedRegions(idStr);
         if (cancelled) return;
-        await loadReservedIps(idStr, "");
+        await Promise.all([loadInstances(idStr), loadReservedIps(idStr, "")]);
       } else {
         setLoading(false);
       }
@@ -155,14 +217,14 @@ export default function ReservedIpsPage() {
     return () => {
       cancelled = true;
     };
-  }, [loadAccounts, loadSubscribedRegions, loadReservedIps]);
+  }, [loadAccounts, loadSubscribedRegions, loadInstances, loadReservedIps]);
 
   async function handleAccountChange(newId: string) {
     setAccountId(newId);
     setRegionFilter("");
     regionFilterRef.current = "";
     await loadSubscribedRegions(newId);
-    await loadReservedIps(newId, "");
+    await Promise.all([loadInstances(newId), loadReservedIps(newId, "")]);
   }
 
   function openCreateDialog() {
@@ -170,7 +232,29 @@ export default function ReservedIpsPage() {
     const homeRegion = subscribedRegions.find(item => item.isHomeRegion)?.region || subscribedRegions[0]?.region;
     setCreateName("");
     setCreateRegion(regionFilter || homeRegion || selected?.region || "");
+    setCreateInstanceId("");
+    setCreatePrivateIpId("");
+    void loadInstances(accountId);
     setCreateOpen(true);
+  }
+
+  // 申請對話框：選執行個體後自動解析 private IP
+  async function handleCreateInstanceChange(value: string) {
+    setCreateInstanceId(value);
+    if (!value) {
+      setCreatePrivateIpId("");
+      return;
+    }
+    const instance = instances.find(item => item.id === value);
+    setCreatePrivateIpId(await resolvePrivateIpId(value, instance?.region || createRegion));
+  }
+
+  // 綁定對話框：選執行個體後自動填入 private IP
+  async function handleAttachInstanceChange(value: string) {
+    setAttachInstanceId(value);
+    if (!value) return;
+    const instance = instances.find(item => item.id === value);
+    setTargetPrivateIpId(await resolvePrivateIpId(value, attachTarget?.region || instance?.region || ""));
   }
 
   // 建立保留 IP
@@ -184,6 +268,7 @@ export default function ReservedIpsPage() {
           accountId,
           region: createRegion || undefined,
           displayName: createName.trim() || undefined,
+          ...(createPrivateIpId ? { privateIpId: createPrivateIpId } : {}),
         }),
       });
       if (!response.ok) throw new Error(await readError(response));
@@ -443,6 +528,9 @@ export default function ReservedIpsPage() {
                                     aria-label="指派至執行個體"
                                     onPress={() => {
                                       setAttachTarget(row);
+                                      setAttachInstanceId("");
+                                      setTargetPrivateIpId("");
+                                      void loadInstances(accountId);
                                       setTargetPrivateIpId("");
                                     }}
                                   >
@@ -512,6 +600,32 @@ export default function ReservedIpsPage() {
               className="mt-1"
             />
           </div>
+          <div>
+            <label htmlFor="create-reserved-ip-instance" className="text-xs font-medium">綁定到執行個體（選填）</label>
+            <div className="mt-1">
+              <CustomSelect
+                id="create-reserved-ip-instance"
+                value={createInstanceId}
+                placeholder="先不綁定，稍後再指派"
+                options={[
+                  { value: "", label: "先不綁定" },
+                  ...instances.map(instance => ({
+                    value: instance.id,
+                    label: instance.displayName || instance.id,
+                  })),
+                ]}
+                onChange={value => void handleCreateInstanceChange(value)}
+              />
+            </div>
+            {resolvingPrivateIp ? (
+              <p className="mt-1 text-[11px] text-muted">解析主要 private IP…</p>
+            ) : createPrivateIpId ? (
+              <p className="mt-1 break-all font-mono text-[11px] text-muted">Private IP：{createPrivateIpId}</p>
+            ) : null}
+            <p className="mt-1 text-[11px] text-muted">
+              選擇後會把該主機目前的臨時公網 IP 換成這顆保留 IP（同一位址入口不中斷太久）。
+            </p>
+          </div>
         </div>
       </ConfirmDialog>
 
@@ -525,9 +639,24 @@ export default function ReservedIpsPage() {
         onConfirm={handleAttach}
       >
         <div className="grid gap-3 text-sm">
-          <p className="text-muted text-xs">
-            請輸入目標執行個體之主要 Private IP OCID（例如從執行個體清單或 VNIC 取得）：
-          </p>
+          <div>
+            <label htmlFor="attach-target-instance" className="text-xs font-medium">目標執行個體（建議）</label>
+            <div className="mt-1">
+              <CustomSelect
+                id="attach-target-instance"
+                value={attachInstanceId}
+                placeholder="選擇執行個體自動填入"
+                options={[
+                  { value: "", label: "手動輸入 Private IP" },
+                  ...instances.map(instance => ({
+                    value: instance.id,
+                    label: instance.displayName || instance.id,
+                  })),
+                ]}
+                onChange={value => void handleAttachInstanceChange(value)}
+              />
+            </div>
+          </div>
           <div>
             <label htmlFor="attach-target-private-ip" className="text-xs font-medium">Private IP OCID</label>
             <Input
@@ -537,7 +666,13 @@ export default function ReservedIpsPage() {
               onChange={event => setTargetPrivateIpId(event.target.value)}
               className="mt-1"
             />
+            {resolvingPrivateIp ? (
+              <p className="mt-1 text-[11px] text-muted">解析主要 private IP…</p>
+            ) : null}
           </div>
+          <p className="text-[11px] text-muted">
+            若該主機目前使用臨時公網 IP，會先自動釋放再由保留 IP 接手；已綁其他保留 IP 時會要求先解綁。
+          </p>
         </div>
       </ConfirmDialog>
 

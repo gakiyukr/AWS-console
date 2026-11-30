@@ -3,6 +3,7 @@
 import { errorResponse, jsonResponse } from "@/server/utils/http.js";
 import { resolveOciAccount, toOciAccountHttpError } from "@/server/utils/oci-account.js";
 import { ociRequestJson } from "@/server/utils/oci-request.js";
+import { getPrimaryPrivateIpId } from "@/server/utils/oci-network.js";
 import { validateInput } from "@/server/utils/validate.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { getEnv } from "@/server/env";
@@ -49,11 +50,17 @@ export async function GET(
         method: "GET",
         path: `/20160918/vnics/${encodeURIComponent(vnicId)}`,
       });
+      // 保留 IP 綁定需要 private IP OCID；主要 private IP 讀取失敗不影響 VNIC 列表
+      const privateIpId = await getPrimaryPrivateIpId(
+        { account: ociAccount, privateKeyPem },
+        vnicId,
+      ).catch(() => null);
       return {
         vnicId,
         displayName: String(vnic?.displayName || ""),
         publicIp: String(vnic?.publicIp || ""),
         hostname: String(vnic?.hostnameLabel || ""),
+        privateIpId,
       };
     }));
     return jsonResponse({ items, region: ociAccount.region });

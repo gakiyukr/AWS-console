@@ -133,6 +133,52 @@ export async function rotateEphemeralPublicIp(ctx, { compartmentOcid, vnicId, em
   );
 }
 
+// ─── 保留 IP 綁定輔助 ──────────────────────────────────────
+
+/** 取得指定 private IP 目前綁定的公網 IP；沒有回 null（OCI 回 404）。 */
+export async function getPublicIpByPrivateIpId(ctx, privateIpId) {
+  try {
+    return await request(ctx)({
+      method: "POST",
+      path: "/20160918/publicIps/actions/getByPrivateIpId",
+      body: { privateIpId },
+    });
+  } catch (error) {
+    if (error instanceof OciApiError && error.statusCode === 404) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * 綁定保留 IP 前的準備：目標 private IP 若使用臨時公網 IP 先釋放，
+ * 讓保留 IP 能接手同一入口；已綁其他保留 IP 時拒絕，避免誤釋放保留資源。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {{ privateIpId: string, targetReservedIpId?: string }} options
+ * @returns {Promise<{ releasedIp: string | null }>}
+ */
+export async function releaseEphemeralForPrivateIp(ctx, { privateIpId, targetReservedIpId = "" }) {
+  if (!privateIpId) {
+    throw new OciApiError("缺少 private IP OCID", 400);
+  }
+  const existing = await getPublicIpByPrivateIpId(ctx, privateIpId);
+  if (!existing?.id) {
+    return { releasedIp: null };
+  }
+  if (existing.lifetime === "RESERVED") {
+    if (targetReservedIpId && existing.id === targetReservedIpId) {
+      return { releasedIp: null };
+    }
+    throw new OciApiError("此 private IP 已綁定其他保留公網 IP，請先解綁該保留 IP。", 409);
+  }
+  await request(ctx)({
+    method: "DELETE",
+    path: `/20160918/publicIps/${encodeURIComponent(existing.id)}`,
+  });
+  return { releasedIp: String(existing.ipAddress || "") };
+}
+
 // ─── IPv6 開通 ──────────────────────────────────────────────
 
 /** 讀取 OCI Ipv6 資源位址欄位（官方為 ipAddress，相容舊測試的 address）。 */

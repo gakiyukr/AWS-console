@@ -2,7 +2,7 @@
 import { errorResponse, jsonResponse, readJsonBody } from "@/server/utils/http.js";
 import { validateInput } from "@/server/utils/validate.js";
 import { resolveOciAccount, toOciAccountHttpError } from "@/server/utils/oci-account.js";
-import { listReservedPublicIps, createReservedPublicIp } from "@/server/utils/oci-network.js";
+import { listReservedPublicIps, createReservedPublicIp, releaseEphemeralForPrivateIp } from "@/server/utils/oci-network.js";
 import { readyOciRegions } from "@/server/utils/oci-regions.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { appendOperationLog, listCachedOciRegions } from "@/server/utils/db.js";
@@ -120,6 +120,10 @@ export async function POST(request: Request): Promise<Response> {
 
   try {
     const ctx = { account: resolved.ociAccount, privateKeyPem: resolved.privateKeyPem };
+    if (privateIpId) {
+      // 申請即綁定：目標主機的臨時公網 IP 先釋放，避免兩個公網 IP 衝突
+      await releaseEphemeralForPrivateIp(ctx, { privateIpId });
+    }
     const created = await createReservedPublicIp(ctx, {
       compartmentOcid: resolved.ociAccount.compartmentOcid,
       displayName: displayName || undefined,

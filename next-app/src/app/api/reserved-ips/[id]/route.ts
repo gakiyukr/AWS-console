@@ -3,7 +3,7 @@ import { errorResponse, jsonResponse, readJsonBody } from "@/server/utils/http.j
 import { validateInput } from "@/server/utils/validate.js";
 import { resolveOciAccount, toOciAccountHttpError } from "@/server/utils/oci-account.js";
 import { resolveInstanceContext } from "@/server/utils/oci-regions.js";
-import { updateReservedPublicIp, deleteReservedPublicIp } from "@/server/utils/oci-network.js";
+import { updateReservedPublicIp, deleteReservedPublicIp, releaseEphemeralForPrivateIp } from "@/server/utils/oci-network.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { appendOperationLog } from "@/server/utils/db.js";
 import { getEnv } from "@/server/env";
@@ -43,6 +43,10 @@ export async function PUT(
   }
 
   try {
+    // 目標主機若仍使用臨時公網 IP，先釋放，再由保留 IP 接手同一位址入口
+    if (privateIpId) {
+      await releaseEphemeralForPrivateIp(ctx, { privateIpId, targetReservedIpId: id });
+    }
     const updated = await updateReservedPublicIp(ctx, id, {
       privateIpId,
       displayName,

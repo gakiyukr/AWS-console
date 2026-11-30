@@ -869,6 +869,35 @@ export async function listSecurityLists(ctx, options = {}) {
   };
 }
 
+/**
+ * 建立安全清單（綁定到指定 VCN，初始無規則）。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {{ compartmentOcid?: string, vcnId: string, name: string }} options
+ */
+export async function createSecurityList(ctx, { compartmentOcid, vcnId, name }) {
+  return request(ctx)({
+    method: "POST",
+    path: "/20160918/securityLists",
+    body: {
+      compartmentId: compartmentOcid || ctx.account.compartmentOcid,
+      vcnId,
+      displayName: name,
+      ingressSecurityRules: [],
+      egressSecurityRules: [],
+    },
+  });
+}
+
+/** 刪除安全清單（VCN 的 Default Security List 由 OCI 拒絕刪除）。 */
+export async function deleteSecurityList(ctx, securityListId) {
+  return ociSignedFetch({
+    account: ctx.account,
+    privateKeyPem: ctx.privateKeyPem,
+    method: "DELETE",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+  });
+}
+
 /** 取得單一安全清單（含規則）。 */
 export async function getSecurityList(ctx, securityListId) {
   return request(ctx)({

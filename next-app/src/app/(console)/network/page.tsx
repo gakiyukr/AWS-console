@@ -105,10 +105,18 @@ export default function NetworkPage() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [ruleTab, setRuleTab] = useState<"ingress" | "egress">("ingress");
 
-  // 新增規則對話框
-  const [ruleDialogList, setRuleDialogList] = useState<SecurityListRow | null>(null);
+  // 新增規則表單（行內展開；不用 Modal，避免下拉選單被 Modal 焦點鎖擋住）
+  const [ruleFormListId, setRuleFormListId] = useState<string | null>(null);
   const [ruleForm, setRuleForm] = useState(EMPTY_RULE_FORM);
   const [savingRule, setSavingRule] = useState(false);
+
+  // 新增／刪除安全清單
+  const [createListOpen, setCreateListOpen] = useState(false);
+  const [createListName, setCreateListName] = useState("");
+  const [createListVcnId, setCreateListVcnId] = useState("");
+  const [creatingList, setCreatingList] = useState(false);
+  const [listToDelete, setListToDelete] = useState<SecurityListRow | null>(null);
+  const [deletingList, setDeletingList] = useState(false);
 
   // 刪除規則確認
   const [ruleToDelete, setRuleToDelete] = useState<{ list: SecurityListRow, direction: "ingress" | "egress", index: number } | null>(null);
@@ -213,8 +221,64 @@ export default function NetworkPage() {
     return ruleTab === "ingress" ? list.ingress : list.egress;
   }
 
+  function openCreateListDialog() {
+    setCreateListName("");
+    setCreateListVcnId(vcns[0]?.id || "");
+    setCreateListOpen(true);
+  }
+
+  async function submitCreateList() {
+    if (!createListVcnId) {
+      toastDanger("請選擇要綁定的 VCN");
+      return;
+    }
+    setCreatingList(true);
+    try {
+      const response = await fetch("/api/network/security-lists", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId,
+          region: regionFilter || undefined,
+          vcnId: createListVcnId,
+          name: createListName.trim(),
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      toast("安全清單已建立");
+      setCreateListOpen(false);
+      await loadNetwork(accountId, regionFilter);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "建立安全清單失敗");
+    } finally {
+      setCreatingList(false);
+    }
+  }
+
+  async function submitDeleteList() {
+    if (!listToDelete) return;
+    setDeletingList(true);
+    try {
+      const response = await fetch(`/api/network/security-lists/${encodeURIComponent(listToDelete.id)}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId, region: regionFilter || undefined }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      toast("安全清單已刪除");
+      if (expandedId === listToDelete.id) setExpandedId(null);
+      if (ruleFormListId === listToDelete.id) setRuleFormListId(null);
+      setListToDelete(null);
+      await loadNetwork(accountId, regionFilter);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "刪除安全清單失敗");
+    } finally {
+      setDeletingList(false);
+    }
+  }
+
   async function submitAddRule() {
-    if (!ruleDialogList) return;
+    if (!ruleFormListId) return;
     setSavingRule(true);
     try {
       const body: Record<string, unknown> = {
@@ -238,7 +302,7 @@ export default function NetworkPage() {
         if (ruleForm.icmpType) body.icmpType = Number(ruleForm.icmpType);
         if (ruleForm.icmpCode) body.icmpCode = Number(ruleForm.icmpCode);
       }
-      const response = await fetch(`/api/network/security-lists/${encodeURIComponent(ruleDialogList.id)}/rules`, {
+      const response = await fetch(`/api/network/security-lists/${encodeURIComponent(ruleFormListId)}/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -246,7 +310,7 @@ export default function NetworkPage() {
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ added: boolean }>(response);
       toast(payload.added ? "規則已新增" : "相同規則已存在，未重複新增");
-      setRuleDialogList(null);
+      setRuleFormListId(null);
       setRuleForm(EMPTY_RULE_FORM);
       await loadNetwork(accountId, regionFilter);
     } catch (error) {
@@ -346,7 +410,13 @@ export default function NetworkPage() {
 
       <Card>
         <Card.Header>
-          <Card.Title>安全清單</Card.Title>
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <Card.Title>安全清單</Card.Title>
+            <Button size="sm" variant="secondary" isDisabled={vcns.length === 0} onPress={openCreateListDialog}>
+              <Plus aria-hidden size={14} />
+              新增安全清單
+            </Button>
+          </div>
         </Card.Header>
         <Card.Content>
           {lists.length === 0 ? (
@@ -395,18 +465,141 @@ export default function NetworkPage() {
                               出站規則
                             </Button>
                           </div>
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onPress={() => {
-                              setRuleForm(EMPTY_RULE_FORM);
-                              setRuleDialogList(list);
-                            }}
-                          >
-                            <Plus aria-hidden size={14} />
-                            新增規則
-                          </Button>
+                          <div className="flex flex-wrap gap-1">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onPress={() => {
+                                if (ruleFormListId === list.id) {
+                                  setRuleFormListId(null);
+                                  return;
+                                }
+                                setRuleForm(EMPTY_RULE_FORM);
+                                setRuleFormListId(list.id);
+                              }}
+                            >
+                              <Plus aria-hidden size={14} />
+                              {ruleFormListId === list.id ? "取消新增" : "新增規則"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onPress={() => setListToDelete(list)}
+                            >
+                              刪除此清單
+                            </Button>
+                          </div>
                         </div>
+
+                        {ruleFormListId === list.id ? (
+                          <div className="mb-3 grid gap-3 rounded-md border border-divider bg-surface-secondary/40 p-3">
+                            <div className="grid gap-3 md:grid-cols-2">
+                              <div className="grid gap-1">
+                                <Label htmlFor="rule-protocol">協議</Label>
+                                <CustomSelect
+                                  id="rule-protocol"
+                                  value={ruleForm.protocol}
+                                  options={[
+                                    { value: "6", label: "TCP" },
+                                    { value: "17", label: "UDP" },
+                                    { value: "1", label: "ICMP" },
+                                    { value: "all", label: "全部" },
+                                  ]}
+                                  onChange={value => setRuleForm(prev => ({ ...prev, protocol: value }))}
+                                />
+                              </div>
+                              <div className="grid gap-1">
+                                <Label htmlFor="rule-cidr">{ruleTab === "ingress" ? "來源 CIDR" : "目標 CIDR"}</Label>
+                                <Input
+                                  id="rule-cidr"
+                                  value={ruleForm.cidr}
+                                  placeholder="0.0.0.0/0"
+                                  onChange={event => setRuleForm(prev => ({ ...prev, cidr: event.target.value }))}
+                                />
+                              </div>
+                            </div>
+                            {ruleForm.protocol === "6" || ruleForm.protocol === "17" ? (
+                              <div className="grid gap-3 md:grid-cols-2">
+                                <div className="grid gap-1">
+                                  <Label htmlFor="rule-port-min">起始埠</Label>
+                                  <Input
+                                    id="rule-port-min"
+                                    type="number"
+                                    min={0}
+                                    max={65535}
+                                    value={ruleForm.portMin}
+                                    placeholder="0"
+                                    onChange={event => setRuleForm(prev => ({ ...prev, portMin: event.target.value }))}
+                                  />
+                                </div>
+                                <div className="grid gap-1">
+                                  <Label htmlFor="rule-port-max">結束埠</Label>
+                                  <Input
+                                    id="rule-port-max"
+                                    type="number"
+                                    min={0}
+                                    max={65535}
+                                    value={ruleForm.portMax}
+                                    placeholder="65535"
+                                    onChange={event => setRuleForm(prev => ({ ...prev, portMax: event.target.value }))}
+                                  />
+                                </div>
+                              </div>
+                            ) : null}
+                            {ruleForm.protocol === "1" ? (
+                              <div className="grid gap-3 md:grid-cols-2">
+                                <div className="grid gap-1">
+                                  <Label htmlFor="rule-icmp-type">ICMP Type</Label>
+                                  <Input
+                                    id="rule-icmp-type"
+                                    type="number"
+                                    value={ruleForm.icmpType}
+                                    placeholder="3"
+                                    onChange={event => setRuleForm(prev => ({ ...prev, icmpType: event.target.value }))}
+                                  />
+                                </div>
+                                <div className="grid gap-1">
+                                  <Label htmlFor="rule-icmp-code">ICMP Code</Label>
+                                  <Input
+                                    id="rule-icmp-code"
+                                    type="number"
+                                    value={ruleForm.icmpCode}
+                                    placeholder="4"
+                                    onChange={event => setRuleForm(prev => ({ ...prev, icmpCode: event.target.value }))}
+                                  />
+                                </div>
+                              </div>
+                            ) : null}
+                            <div className="grid gap-1">
+                              <Label htmlFor="rule-description">描述（可選）</Label>
+                              <Input
+                                id="rule-description"
+                                value={ruleForm.description}
+                                placeholder="例：允許 HTTPS"
+                                onChange={event => setRuleForm(prev => ({ ...prev, description: event.target.value }))}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between rounded-md border border-divider p-3">
+                              <div className="space-y-0.5">
+                                <Label htmlFor="rule-stateless" className="text-sm font-medium cursor-pointer">Stateless 規則</Label>
+                                <p className="text-xs text-muted">無狀態規則需另行設定返回流量</p>
+                              </div>
+                              <Switch
+                                id="rule-stateless"
+                                checked={ruleForm.stateless}
+                                onCheckedChange={value => setRuleForm(prev => ({ ...prev, stateless: value }))}
+                              />
+                            </div>
+                            <div className="flex justify-end gap-2">
+                              <Button size="sm" variant="secondary" onPress={() => setRuleFormListId(null)}>
+                                取消
+                              </Button>
+                              <Button size="sm" variant="primary" isDisabled={savingRule} onPress={() => void submitAddRule()}>
+                                {savingRule ? "新增中…" : "新增規則"}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
 
                         <NoSsr>
                           <Table.Root>
@@ -512,115 +705,59 @@ export default function NetworkPage() {
         </Card.Content>
       </Card>
 
-      {/* 新增規則 */}
+      {/* 新增安全清單 */}
       <ConfirmDialog
-        open={ruleDialogList !== null}
-        onOpenChange={open => { if (!open) { setRuleDialogList(null); setRuleForm(EMPTY_RULE_FORM); } }}
-        title={`新增${ruleTab === "ingress" ? "入站" : "出站"}規則`}
-        confirmLabel={savingRule ? "新增中…" : "新增"}
-        pending={savingRule}
-        onConfirm={() => void submitAddRule()}
+        open={createListOpen}
+        onOpenChange={setCreateListOpen}
+        title="建立安全清單"
+        confirmLabel={creatingList ? "建立中…" : "建立"}
+        pending={creatingList}
+        onConfirm={() => void submitCreateList()}
       >
         <div className="grid gap-3 text-sm">
           <div className="grid gap-1">
-            <Label htmlFor="rule-protocol">協議</Label>
+            <Label htmlFor="create-list-vcn">綁定的 VCN</Label>
             <CustomSelect
-              id="rule-protocol"
-              value={ruleForm.protocol}
-              options={[
-                { value: "6", label: "TCP" },
-                { value: "17", label: "UDP" },
-                { value: "1", label: "ICMP" },
-                { value: "all", label: "全部" },
-              ]}
-              onChange={value => setRuleForm(prev => ({ ...prev, protocol: value }))}
+              id="create-list-vcn"
+              value={createListVcnId}
+              placeholder="請選擇 VCN"
+              options={vcns.map(vcn => ({ value: vcn.id, label: vcn.name }))}
+              onChange={setCreateListVcnId}
             />
           </div>
           <div className="grid gap-1">
-            <Label htmlFor="rule-cidr">{ruleTab === "ingress" ? "來源 CIDR" : "目標 CIDR"}</Label>
+            <Label htmlFor="create-list-name">名稱</Label>
             <Input
-              id="rule-cidr"
-              value={ruleForm.cidr}
-              placeholder="0.0.0.0/0"
-              onChange={event => setRuleForm(prev => ({ ...prev, cidr: event.target.value }))}
+              id="create-list-name"
+              value={createListName}
+              placeholder="例：web-sl"
+              onChange={event => setCreateListName(event.target.value)}
             />
           </div>
-          {ruleForm.protocol === "6" || ruleForm.protocol === "17" ? (
-            <div className="grid grid-cols-2 gap-3">
-              <div className="grid gap-1">
-                <Label htmlFor="rule-port-min">起始埠</Label>
-                <Input
-                  id="rule-port-min"
-                  type="number"
-                  min={0}
-                  max={65535}
-                  value={ruleForm.portMin}
-                  placeholder="0"
-                  onChange={event => setRuleForm(prev => ({ ...prev, portMin: event.target.value }))}
-                />
-              </div>
-              <div className="grid gap-1">
-                <Label htmlFor="rule-port-max">結束埠</Label>
-                <Input
-                  id="rule-port-max"
-                  type="number"
-                  min={0}
-                  max={65535}
-                  value={ruleForm.portMax}
-                  placeholder="65535"
-                  onChange={event => setRuleForm(prev => ({ ...prev, portMax: event.target.value }))}
-                />
-              </div>
-            </div>
-          ) : null}
-          {ruleForm.protocol === "1" ? (
-            <div className="grid grid-cols-2 gap-3">
-              <div className="grid gap-1">
-                <Label htmlFor="rule-icmp-type">ICMP Type</Label>
-                <Input
-                  id="rule-icmp-type"
-                  type="number"
-                  value={ruleForm.icmpType}
-                  placeholder="3"
-                  onChange={event => setRuleForm(prev => ({ ...prev, icmpType: event.target.value }))}
-                />
-              </div>
-              <div className="grid gap-1">
-                <Label htmlFor="rule-icmp-code">ICMP Code</Label>
-                <Input
-                  id="rule-icmp-code"
-                  type="number"
-                  value={ruleForm.icmpCode}
-                  placeholder="4"
-                  onChange={event => setRuleForm(prev => ({ ...prev, icmpCode: event.target.value }))}
-                />
-              </div>
-            </div>
-          ) : null}
-          <div className="grid gap-1">
-            <Label htmlFor="rule-description">描述（可選）</Label>
-            <Input
-              id="rule-description"
-              value={ruleForm.description}
-              placeholder="例：允許 HTTPS"
-              onChange={event => setRuleForm(prev => ({ ...prev, description: event.target.value }))}
-            />
-          </div>
-          <div className="flex items-center justify-between rounded-md border border-divider p-3">
-            <div className="space-y-0.5">
-              <Label htmlFor="rule-stateless" className="text-sm font-medium cursor-pointer">Stateless 規則</Label>
-              <p className="text-xs text-muted">無狀態規則需另行設定返回流量</p>
-            </div>
-            <Switch
-              id="rule-stateless"
-              checked={ruleForm.stateless}
-              onCheckedChange={value => setRuleForm(prev => ({ ...prev, stateless: value }))}
-            />
-          </div>
-          <p className="text-xs text-muted">
-            變更會立即套用到此安全清單；既有連線不受影響。
+          <p className="text-[11px] text-muted">
+            建立後為空規則清單；要讓子網使用它，需在 OCI 主控台把子網的安全清單換成這一份。
           </p>
         </div>
+      </ConfirmDialog>
+
+      {/* 刪除安全清單 */}
+      <ConfirmDialog
+        open={listToDelete !== null}
+        onOpenChange={open => { if (!open) setListToDelete(null); }}
+        title="刪除安全清單"
+        confirmLabel={deletingList ? "刪除中…" : "刪除"}
+        pending={deletingList}
+        danger
+        onConfirm={() => void submitDeleteList()}
+      >
+        {listToDelete ? (
+          <div className="grid gap-2 text-sm">
+            <p>確定刪除安全清單「{listToDelete.name}」？</p>
+            <p className="rounded-md border border-danger/40 bg-danger/10 p-3 text-xs text-danger">
+              VCN 的 Default Security List 無法刪除；仍被子網引用的清單也會被 OCI 拒絕。
+            </p>
+          </div>
+        ) : null}
       </ConfirmDialog>
 
       {/* 刪除規則 */}

@@ -198,9 +198,10 @@ export default function NetworkPage() {
       const listsPayload = await readJson<{ items: SecurityListRow[], region: string }>(listsResponse);
       const vcnsPayload = await readJson<{ items: VcnRow[], region: string }>(vcnsResponse);
       const subnetsPayload = await readJson<{ items: SubnetRow[], region: string }>(subnetsResponse);
-      setLists(listsPayload.items);
-      setVcns(vcnsPayload.items);
-      setSubnets(subnetsPayload.items);
+      // 部署切換期間可能取得舊版回應（缺少 items/subnets 欄位），一律退化為空清單避免整頁崩潰
+      setLists(Array.isArray(listsPayload.items) ? listsPayload.items : []);
+      setVcns(Array.isArray(vcnsPayload.items) ? vcnsPayload.items : []);
+      setSubnets(Array.isArray(subnetsPayload.items) ? subnetsPayload.items : []);
       setRegion(listsPayload.region || vcnsPayload.region || subnetsPayload.region || "");
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "載入網路資源失敗");
@@ -246,7 +247,7 @@ export default function NetworkPage() {
 
   function openSubnetLists(subnet: SubnetRow) {
     setSubnetTarget(subnet);
-    setSelectedSecurityListIds([...subnet.securityListIds]);
+    setSelectedSecurityListIds([...(subnet.securityListIds ?? [])]);
   }
 
   function toggleSubnetSecurityList(id: string) {
@@ -492,6 +493,8 @@ export default function NetworkPage() {
               {lists.map(list => {
                 const expanded = expandedId === list.id;
                 const rules = currentRules(list);
+                // 舊版回應可能沒有 subnets 欄位，缺省視為未被引用
+                const usedSubnets = list.subnets ?? [];
                 return (
                   <div key={list.id} className="rounded-lg border border-divider">
                     <button
@@ -512,10 +515,10 @@ export default function NetworkPage() {
 
                     {expanded ? (
                       <div className="border-t border-divider px-4 py-3">
-                        <p className={`mb-3 text-xs ${list.subnets.length === 0 ? "text-warning" : "text-muted"}`}>
-                          {list.subnets.length === 0
+                        <p className={`mb-3 text-xs ${usedSubnets.length === 0 ? "text-warning" : "text-muted"}`}>
+                          {usedSubnets.length === 0
                             ? "未被任何子網使用：此清單的規則目前不生效。"
-                            : `使用中的子網：${list.subnets.map(subnet => `${subnet.name}${subnet.primary ? "（主要）" : ""}`).join("、")}`}
+                            : `使用中的子網：${usedSubnets.map(subnet => `${subnet.name}${subnet.primary ? "（主要）" : ""}`).join("、")}`}
                         </p>
                         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                           <div className="flex gap-1">
@@ -743,30 +746,33 @@ export default function NetworkPage() {
                   <Table.Column>操作</Table.Column>
                 </Table.Header>
                 <Table.Body>
-                  {subnets.map(subnet => (
-                    <Table.Row key={subnet.id}>
-                      <Table.Cell>
-                        <span className="block max-w-[220px] truncate text-sm" title={subnet.name}>{subnet.name}</span>
-                      </Table.Cell>
-                      <Table.Cell className="text-xs">{subnet.vcnName || "—"}</Table.Cell>
-                      <Table.Cell><span className="font-mono text-xs">{subnet.cidrBlock || "—"}</span></Table.Cell>
-                      <Table.Cell className="max-w-[160px] text-xs">
-                        <span className="block truncate" title={subnet.availabilityDomain}>{subnet.availabilityDomain || "—"}</span>
-                      </Table.Cell>
-                      <Table.Cell className="max-w-[260px] text-xs">
-                        <span className="block truncate" title={subnet.securityListNames.join("、")}>
-                          {subnet.securityListNames.length > 0
-                            ? subnet.securityListNames.map((name, index) => `${name}${index === 0 ? "（主要）" : ""}`).join("、")
-                            : "—"}
-                        </span>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Button size="sm" variant="secondary" onPress={() => openSubnetLists(subnet)}>
-                          更改安全清單
-                        </Button>
-                      </Table.Cell>
-                    </Table.Row>
-                  ))}
+                  {subnets.map(subnet => {
+                    const securityListNames = subnet.securityListNames ?? [];
+                    return (
+                      <Table.Row key={subnet.id}>
+                        <Table.Cell>
+                          <span className="block max-w-[220px] truncate text-sm" title={subnet.name}>{subnet.name}</span>
+                        </Table.Cell>
+                        <Table.Cell className="text-xs">{subnet.vcnName || "—"}</Table.Cell>
+                        <Table.Cell><span className="font-mono text-xs">{subnet.cidrBlock || "—"}</span></Table.Cell>
+                        <Table.Cell className="max-w-[160px] text-xs">
+                          <span className="block truncate" title={subnet.availabilityDomain}>{subnet.availabilityDomain || "—"}</span>
+                        </Table.Cell>
+                        <Table.Cell className="max-w-[260px] text-xs">
+                          <span className="block truncate" title={securityListNames.join("、")}>
+                            {securityListNames.length > 0
+                              ? securityListNames.map((name, index) => `${name}${index === 0 ? "（主要）" : ""}`).join("、")
+                              : "—"}
+                          </span>
+                        </Table.Cell>
+                        <Table.Cell>
+                          <Button size="sm" variant="secondary" onPress={() => openSubnetLists(subnet)}>
+                            更改安全清單
+                          </Button>
+                        </Table.Cell>
+                      </Table.Row>
+                    );
+                  })}
                 </Table.Body>
               </Table.Content>
             </Table.Root>

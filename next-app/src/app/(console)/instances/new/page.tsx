@@ -4,7 +4,7 @@
 // 映像（依 shape 相容清單，前端依 OS 分組）／開機磁碟／VCN 子網／SSH 公鑰。
 // 送出後為 PROVISIONING 過渡態，總覽頁會自動輪詢到 RUNNING。
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft, Loader2, Network, Plus, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { toast } from "@heroui/react/toast";
@@ -77,6 +77,7 @@ const MAX_BOOT_VOLUME_GB = 200;
 
 export default function NewInstancePage() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const [accounts, setAccounts] = useState<OciAccountOption[]>([]);
   const [accountId, setAccountId] = useState("");
   const [options, setOptions] = useState<CreateOptions | null>(null);
@@ -254,12 +255,19 @@ export default function NewInstancePage() {
       void loadSshKeys();
       const loaded = await loadAccounts();
       if (cancelled) return;
-      const firstAccount = loaded[0];
+      // 由總覽頁帶入目前帳號／區域，避免建機頁跳回第一個帳號
+      const requestedAccountId = searchParams.get("account_id") || "";
+      const requestedRegion = searchParams.get("region") || "";
+      const firstAccount = loaded.find(item => String(item.id) === requestedAccountId) ?? loaded[0];
       if (typeof firstAccount?.id === "number") {
         setAccountId(String(firstAccount.id));
         const regions = await loadSubscribedRegions(String(firstAccount.id), firstAccount.region || "");
         if (cancelled) return;
-        const homeRegion = regions.find(item => item.isHomeRegion)?.region || regions[0]?.region || firstAccount.region || "";
+        const homeRegion = regions.find(item => item.region === requestedRegion)?.region
+          || regions.find(item => item.isHomeRegion)?.region
+          || regions[0]?.region
+          || firstAccount.region
+          || "";
         setRegion(homeRegion);
         await loadOptions(String(firstAccount.id), homeRegion);
       } else {

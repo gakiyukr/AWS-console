@@ -37,6 +37,12 @@ interface RuleView {
   direction: "ingress" | "egress"
 }
 
+interface SubscribedRegionOption {
+  region: string
+  isHomeRegion: boolean
+  status: string
+}
+
 interface SecurityListRow {
   id: string
   name: string
@@ -93,6 +99,9 @@ export default function NetworkPage() {
   const [lists, setLists] = useState<SecurityListRow[]>([]);
   const [vcns, setVcns] = useState<VcnRow[]>([]);
   const [region, setRegion] = useState("");
+  // 區域篩選：多區域帳號的操作與查詢都必須指定區域
+  const [subscribedRegions, setSubscribedRegions] = useState<SubscribedRegionOption[]>([]);
+  const [regionFilter, setRegionFilter] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [ruleTab, setRuleTab] = useState<"ingress" | "egress">("ingress");
 
@@ -122,11 +131,35 @@ export default function NetworkPage() {
     }
   }, []);
 
-  const loadNetwork = useCallback(async (targetAccountId: string) => {
+  const loadRegions = useCallback(async (targetAccountId: string) => {
+    if (!targetAccountId) {
+      setSubscribedRegions([]);
+      return [];
+    }
+    try {
+      const response = await fetch(`/api/oci-accounts/${targetAccountId}/regions`);
+      if (!response.ok) {
+        setSubscribedRegions([]);
+        return [];
+      }
+      const payload = await readJson<{ regions?: SubscribedRegionOption[] }>(response);
+      const raw = payload.regions || [];
+      const ready = raw.filter(item => item.status === "READY");
+      const list = ready.length > 0 ? ready : raw;
+      setSubscribedRegions(list);
+      return list;
+    } catch {
+      setSubscribedRegions([]);
+      return [];
+    }
+  }, []);
+
+  const loadNetwork = useCallback(async (targetAccountId: string, filterRegion: string) => {
     if (!targetAccountId) return;
     setLoading(true);
     try {
       const query = new URLSearchParams({ account_id: targetAccountId });
+      if (filterRegion) query.set("region", filterRegion);
       const [listsResponse, vcnsResponse] = await Promise.all([
         fetch(`/api/network/security-lists?${query.toString()}`),
         fetch(`/api/network/vcns?${query.toString()}`),
@@ -151,17 +184,29 @@ export default function NetworkPage() {
       if (loaded.length > 0) {
         const first = String(loaded[0].id);
         setAccountId(first);
-        await loadNetwork(first);
+        const regions = await loadRegions(first);
+        const homeRegion = regions.find(item => item.isHomeRegion)?.region || regions[0]?.region || "";
+        setRegionFilter(homeRegion);
+        await loadNetwork(first, homeRegion);
       } else {
         setLoading(false);
       }
     })();
-  }, [loadAccounts, loadNetwork]);
+  }, [loadAccounts, loadRegions, loadNetwork]);
 
   async function handleAccountChange(value: string) {
     setAccountId(value);
     setExpandedId(null);
-    await loadNetwork(value);
+    const regions = await loadRegions(value);
+    const homeRegion = regions.find(item => item.isHomeRegion)?.region || regions[0]?.region || "";
+    setRegionFilter(homeRegion);
+    await loadNetwork(value, homeRegion);
+  }
+
+  async function handleRegionChange(value: string) {
+    setRegionFilter(value);
+    setExpandedId(null);
+    await loadNetwork(accountId, value);
   }
 
   function currentRules(list: SecurityListRow): RuleView[] {
@@ -174,6 +219,7 @@ export default function NetworkPage() {
     try {
       const body: Record<string, unknown> = {
         accountId,
+        region: regionFilter || undefined,
         direction: ruleTab,
         protocol: ruleForm.protocol,
         cidr: ruleForm.cidr.trim(),
@@ -202,7 +248,7 @@ export default function NetworkPage() {
       toast(payload.added ? "規則已新增" : "相同規則已存在，未重複新增");
       setRuleDialogList(null);
       setRuleForm(EMPTY_RULE_FORM);
-      await loadNetwork(accountId);
+      await loadNetwork(accountId, regionFilter);
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "新增規則失敗");
     } finally {
@@ -219,6 +265,7 @@ export default function NetworkPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           accountId,
+          region: regionFilter || undefined,
           direction: ruleToDelete.direction,
           index: ruleToDelete.index,
         }),
@@ -226,7 +273,7 @@ export default function NetworkPage() {
       if (!response.ok) throw new Error(await readError(response));
       toast("規則已刪除");
       setRuleToDelete(null);
-      await loadNetwork(accountId);
+      await loadNetwork(accountId, regionFilter);
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "刪除規則失敗");
     } finally {
@@ -241,12 +288,12 @@ export default function NetworkPage() {
       const response = await fetch(`/api/network/vcns/${encodeURIComponent(vcnToDelete.id)}`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId }),
+        body: JSON.stringify({ accountId, region: regionFilter || undefined }),
       });
       if (!response.ok) throw new Error(await readError(response));
       toast("VCN 已刪除");
       setVcnToDelete(null);
-      await loadNetwork(accountId);
+      await loadNetwork(accountId, regionFilter);
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "刪除 VCN 失敗");
     } finally {
@@ -276,7 +323,21 @@ export default function NetworkPage() {
               onChange={value => void handleAccountChange(value)}
             />
           </div>
-          <Button size="sm" variant="secondary" isDisabled={loading || !accountId} onPress={() => void loadNetwork(accountId)}>
+          {subscribedRegions.length > 1 ? (
+            <div className="w-48">
+              <CustomSelect
+                id="oci-network-region"
+                value={regionFilter}
+                placeholder="請選擇區域"
+                options={subscribedRegions.map(item => ({
+                  value: item.region,
+                  label: ociRegionLabel(item.region),
+                }))}
+                onChange={value => void handleRegionChange(value)}
+              />
+            </div>
+          ) : null}
+          <Button size="sm" variant="secondary" isDisabled={loading || !accountId} onPress={() => void loadNetwork(accountId, regionFilter)}>
             <RefreshCw aria-hidden size={14} className={loading ? "animate-spin" : ""} />
             重新整理
           </Button>

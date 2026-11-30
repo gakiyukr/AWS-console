@@ -585,7 +585,11 @@ export default function ReservedIpsPage() {
                     value: item.region,
                     label: ociRegionLabel(item.region),
                   }))}
-                  onChange={setCreateRegion}
+                  onChange={value => {
+                    setCreateRegion(value);
+                    setCreateInstanceId("");
+                    setCreatePrivateIpId("");
+                  }}
                 />
               </div>
             </div>
@@ -609,10 +613,12 @@ export default function ReservedIpsPage() {
                 placeholder="先不綁定，稍後再指派"
                 options={[
                   { value: "", label: "先不綁定" },
-                  ...instances.map(instance => ({
-                    value: instance.id,
-                    label: instance.displayName || instance.id,
-                  })),
+                  ...instances
+                    .filter(instance => !createRegion || instance.region === createRegion)
+                    .map(instance => ({
+                      value: instance.id,
+                      label: instance.displayName || instance.id,
+                    })),
                 ]}
                 onChange={value => void handleCreateInstanceChange(value)}
               />
@@ -625,6 +631,9 @@ export default function ReservedIpsPage() {
             <p className="mt-1 text-[11px] text-muted">
               選擇後會把該主機目前的臨時公網 IP 換成這顆保留 IP（同一位址入口不中斷太久）。
             </p>
+            {createRegion && !instances.some(instance => instance.region === createRegion) ? (
+              <p className="mt-1 text-[11px] text-muted">此區域目前沒有執行個體可綁定。</p>
+            ) : null}
           </div>
         </div>
       </ConfirmDialog>
@@ -648,10 +657,12 @@ export default function ReservedIpsPage() {
                 placeholder="選擇執行個體自動填入"
                 options={[
                   { value: "", label: "手動輸入 Private IP" },
-                  ...instances.map(instance => ({
-                    value: instance.id,
-                    label: instance.displayName || instance.id,
-                  })),
+                  ...instances
+                    .filter(instance => !attachTarget?.region || instance.region === attachTarget.region)
+                    .map(instance => ({
+                      value: instance.id,
+                      label: instance.displayName || instance.id,
+                    })),
                 ]}
                 onChange={value => void handleAttachInstanceChange(value)}
               />

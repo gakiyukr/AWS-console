@@ -27,6 +27,12 @@ interface InstanceOption {
   region?: string
 }
 
+interface SubscribedRegionOption {
+  region: string
+  isHomeRegion: boolean
+  status: string
+}
+
 interface VnicOption {
   vnicId: string
   displayName: string
@@ -114,6 +120,8 @@ export default function ObservabilityPage() {
   // 流量
   const [instances, setInstances] = useState<InstanceOption[]>([]);
   const [instanceId, setInstanceId] = useState("");
+  // 選定執行個體所在區域：VNIC／流量查詢必須打該區域端點
+  const [instanceRegion, setInstanceRegion] = useState("");
   const [vnics, setVnics] = useState<VnicOption[]>([]);
   const [vnicId, setVnicId] = useState("");
   const [trafficStart, setTrafficStart] = useState(defaultRangeStart());
@@ -142,6 +150,9 @@ export default function ObservabilityPage() {
 
   // 配額
   const [limitService, setLimitService] = useState("compute");
+  // 配額為區域層級：多區域帳號必須指定查詢區域
+  const [subscribedRegions, setSubscribedRegions] = useState<SubscribedRegionOption[]>([]);
+  const [limitsRegion, setLimitsRegion] = useState("");
   const [limitServices, setLimitServices] = useState<string[]>([]);
   const [limits, setLimits] = useState<{ rows: LimitRow[], services: string[], warnings: string[] } | null>(null);
   const [limitsLoading, setLimitsLoading] = useState(false);
@@ -160,10 +171,34 @@ export default function ObservabilityPage() {
     }
   }, []);
 
-  const loadVnics = useCallback(async (targetAccountId: string, targetInstanceId: string) => {
+  const loadRegions = useCallback(async (targetAccountId: string, fallbackRegion: string) => {
+    if (!targetAccountId) {
+      setSubscribedRegions([]);
+      return "";
+    }
+    try {
+      const response = await fetch(`/api/oci-accounts/${targetAccountId}/regions`);
+      if (!response.ok) {
+        setSubscribedRegions([]);
+        return fallbackRegion;
+      }
+      const payload = await readJson<{ regions?: SubscribedRegionOption[] }>(response);
+      const raw = payload.regions || [];
+      const ready = raw.filter(item => item.status === "READY");
+      const list = ready.length > 0 ? ready : raw;
+      setSubscribedRegions(list);
+      return list.find(item => item.isHomeRegion)?.region || list[0]?.region || fallbackRegion;
+    } catch {
+      setSubscribedRegions([]);
+      return fallbackRegion;
+    }
+  }, []);
+
+  const loadVnics = useCallback(async (targetAccountId: string, targetInstanceId: string, targetRegion: string) => {
     if (!targetAccountId || !targetInstanceId) return;
     try {
       const query = new URLSearchParams({ instance_id: targetInstanceId });
+      if (targetRegion) query.set("region", targetRegion);
       const response = await fetch(`/api/oci-accounts/${targetAccountId}/vnics?${query.toString()}`);
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ items: VnicOption[], region: string }>(response);
@@ -182,12 +217,17 @@ export default function ObservabilityPage() {
       const payload = await readJson<{ instances: InstanceOption[], region: string }>(response);
       setInstances(payload.instances);
       setRegion(payload.region || "");
-      const firstInstanceId = payload.instances[0]?.id || "";
+      const first = payload.instances[0];
+      const firstInstanceId = first?.id || "";
+      const firstRegion = first?.region || "";
       setInstanceId(firstInstanceId);
+      setInstanceRegion(firstRegion);
       setVnics([]);
       setVnicId("");
+      setTraffic(null);
+      setMonthly(null);
       if (firstInstanceId) {
-        await loadVnics(targetAccountId, firstInstanceId);
+        await loadVnics(targetAccountId, firstInstanceId, firstRegion);
       }
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "載入執行個體失敗");
@@ -199,11 +239,14 @@ export default function ObservabilityPage() {
       const loaded = await loadAccounts();
       if (loaded.length > 0) {
         const first = String(loaded[0].id);
+        const fallbackRegion = loaded[0].region || "";
         setAccountId(first);
+        const homeRegion = await loadRegions(first, fallbackRegion);
+        setLimitsRegion(homeRegion);
         await loadInstances(first);
       }
     })();
-  }, [loadAccounts, loadInstances]);
+  }, [loadAccounts, loadRegions, loadInstances]);
 
   async function handleAccountChange(value: string) {
     setAccountId(value);
@@ -211,6 +254,9 @@ export default function ObservabilityPage() {
     setMonthly(null);
     setCost(null);
     setLimits(null);
+    const fallbackRegion = accounts.find(account => String(account.id) === value)?.region || "";
+    const homeRegion = await loadRegions(value, fallbackRegion);
+    setLimitsRegion(homeRegion);
     await loadInstances(value);
   }
 
@@ -233,6 +279,7 @@ export default function ObservabilityPage() {
         end,
         interval: trafficInterval,
       });
+      if (instanceRegion) query.set("region", instanceRegion);
       const response = await fetch(`/api/oci-accounts/${accountId}/traffic?${query.toString()}`);
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ points: TrafficPoints }>(response);
@@ -253,6 +300,7 @@ export default function ObservabilityPage() {
         month: monthlyMonth,
       });
       if (vnicId) query.set("vnic_id", vnicId);
+      if (instanceRegion) query.set("region", instanceRegion);
       const response = await fetch(`/api/oci-accounts/${accountId}/traffic/summary?${query.toString()}`);
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ inbound: number, outbound: number, warnings?: string[] }>(response);
@@ -296,6 +344,7 @@ export default function ObservabilityPage() {
       const query = new URLSearchParams();
       const service = targetService ?? limitService;
       if (service) query.set("service", service);
+      if (limitsRegion) query.set("region", limitsRegion);
       const response = await fetch(`/api/oci-accounts/${accountId}/limits?${query.toString()}`);
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ rows: LimitRow[], services: string[], warnings: string[] }>(response);
@@ -380,8 +429,13 @@ export default function ObservabilityPage() {
                     label: instance.displayName || instance.id,
                   }))}
                   onChange={value => {
+                    const selected = instances.find(instance => instance.id === value);
+                    const targetRegion = selected?.region || "";
                     setInstanceId(value);
-                    void loadVnics(accountId, value);
+                    setInstanceRegion(targetRegion);
+                    setTraffic(null);
+                    setMonthly(null);
+                    void loadVnics(accountId, value, targetRegion);
                   }}
                 />
               </div>
@@ -585,6 +639,24 @@ export default function ObservabilityPage() {
         <Card.Content>
           <div className="grid gap-4">
             <div className="flex flex-wrap items-end gap-2">
+              {subscribedRegions.length > 1 ? (
+                <div className="grid w-48 gap-1">
+                  <Label htmlFor="limits-region">區域</Label>
+                  <CustomSelect
+                    id="limits-region"
+                    value={limitsRegion}
+                    placeholder="請選擇區域"
+                    options={subscribedRegions.map(item => ({
+                      value: item.region,
+                      label: ociRegionLabel(item.region),
+                    }))}
+                    onChange={value => {
+                      setLimitsRegion(value);
+                      setLimits(null);
+                    }}
+                  />
+                </div>
+              ) : null}
               <div className="grid w-56 gap-1">
                 <Label htmlFor="limits-service">服務</Label>
                 <CustomSelect

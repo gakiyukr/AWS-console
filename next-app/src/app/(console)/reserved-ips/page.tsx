@@ -5,12 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Copy,
   Globe,
-  Link as LinkIcon,
   Loader2,
   Plus,
   RefreshCw,
-  Trash2,
-  Unlink,
 } from "lucide-react";
 import { toast } from "@heroui/react/toast";
 import { Button } from "@heroui/react/button";
@@ -515,36 +512,31 @@ export default function ReservedIpsPage() {
                                 {isAssigned ? (
                                   <Button
                                     size="sm"
-                                    variant="ghost"
-                                    aria-label="解綁 IP"
+                                    variant="secondary"
                                     onPress={() => handleDetach(row)}
                                   >
-                                    <Unlink size={14} />
+                                    解綁
                                   </Button>
                                 ) : (
                                   <Button
                                     size="sm"
-                                    variant="ghost"
-                                    aria-label="指派至執行個體"
+                                    variant="secondary"
                                     onPress={() => {
                                       setAttachTarget(row);
                                       setAttachInstanceId("");
                                       setTargetPrivateIpId("");
                                       void loadInstances(accountId);
-                                      setTargetPrivateIpId("");
                                     }}
                                   >
-                                    <LinkIcon size={14} />
+                                    綁定
                                   </Button>
                                 )}
                                 <Button
                                   size="sm"
-                                  variant="ghost"
-                                  className="text-danger"
-                                  aria-label="釋放 IP"
+                                  variant="danger"
                                   onPress={() => setDeleteTarget(row)}
                                 >
-                                  <Trash2 size={14} />
+                                  釋放
                                 </Button>
                               </div>
                             </Table.Cell>

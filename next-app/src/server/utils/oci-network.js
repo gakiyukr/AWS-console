@@ -1066,6 +1066,24 @@ export async function deleteVcn(ctx, vcnId) {
   });
 }
 
+/**
+ * 更新子網的安全清單（OCI 要求至少一份、且必須與子網同 VCN）。
+ * 陣列第一筆為主要安全清單。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {string} subnetId
+ * @param {string[]} securityListIds
+ */
+export async function updateSubnetSecurityLists(ctx, subnetId, securityListIds) {
+  if (!Array.isArray(securityListIds) || securityListIds.length === 0) {
+    throw new OciApiError("至少需要一份安全清單", 400);
+  }
+  return request(ctx)({
+    method: "PUT",
+    path: `/20160918/subnets/${encodeURIComponent(subnetId)}`,
+    body: { securityListIds },
+  });
+}
+
 /** 刪除子網（仍有 VNIC 時 OCI 會拒絕）。 */
 export async function deleteSubnet(ctx, subnetId) {
   return ociSignedFetch({

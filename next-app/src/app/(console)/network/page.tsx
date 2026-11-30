@@ -16,6 +16,7 @@ import { readError, readJson, toastDanger } from "@/lib/api-client";
 import { ociRegionLabel } from "@/lib/oci-regions";
 import { CustomSelect } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 
 interface OciAccountOption {
@@ -50,6 +51,18 @@ interface SecurityListRow {
   vcnName: string
   ingress: RuleView[]
   egress: RuleView[]
+  subnets: Array<{ id: string, name: string, primary: boolean }>
+}
+
+interface SubnetRow {
+  id: string
+  name: string
+  vcnId: string
+  vcnName: string
+  cidrBlock: string
+  availabilityDomain: string
+  securityListIds: string[]
+  securityListNames: string[]
 }
 
 interface VcnRow {
@@ -98,6 +111,7 @@ export default function NetworkPage() {
   const [loading, setLoading] = useState(false);
   const [lists, setLists] = useState<SecurityListRow[]>([]);
   const [vcns, setVcns] = useState<VcnRow[]>([]);
+  const [subnets, setSubnets] = useState<SubnetRow[]>([]);
   const [region, setRegion] = useState("");
   // 區域篩選：多區域帳號的操作與查詢都必須指定區域
   const [subscribedRegions, setSubscribedRegions] = useState<SubscribedRegionOption[]>([]);
@@ -109,6 +123,11 @@ export default function NetworkPage() {
   const [ruleFormListId, setRuleFormListId] = useState<string | null>(null);
   const [ruleForm, setRuleForm] = useState(EMPTY_RULE_FORM);
   const [savingRule, setSavingRule] = useState(false);
+
+  // 子網安全清單變更
+  const [subnetTarget, setSubnetTarget] = useState<SubnetRow | null>(null);
+  const [selectedSecurityListIds, setSelectedSecurityListIds] = useState<string[]>([]);
+  const [savingSubnet, setSavingSubnet] = useState(false);
 
   // 新增／刪除安全清單
   const [createListOpen, setCreateListOpen] = useState(false);
@@ -168,17 +187,21 @@ export default function NetworkPage() {
     try {
       const query = new URLSearchParams({ account_id: targetAccountId });
       if (filterRegion) query.set("region", filterRegion);
-      const [listsResponse, vcnsResponse] = await Promise.all([
+      const [listsResponse, vcnsResponse, subnetsResponse] = await Promise.all([
         fetch(`/api/network/security-lists?${query.toString()}`),
         fetch(`/api/network/vcns?${query.toString()}`),
+        fetch(`/api/network/subnets?${query.toString()}`),
       ]);
       if (!listsResponse.ok) throw new Error(await readError(listsResponse));
       if (!vcnsResponse.ok) throw new Error(await readError(vcnsResponse));
+      if (!subnetsResponse.ok) throw new Error(await readError(subnetsResponse));
       const listsPayload = await readJson<{ items: SecurityListRow[], region: string }>(listsResponse);
       const vcnsPayload = await readJson<{ items: VcnRow[], region: string }>(vcnsResponse);
+      const subnetsPayload = await readJson<{ items: SubnetRow[], region: string }>(subnetsResponse);
       setLists(listsPayload.items);
       setVcns(vcnsPayload.items);
-      setRegion(listsPayload.region || vcnsPayload.region || "");
+      setSubnets(subnetsPayload.items);
+      setRegion(listsPayload.region || vcnsPayload.region || subnetsPayload.region || "");
     } catch (error) {
       toastDanger(error instanceof Error ? error.message : "載入網路資源失敗");
     } finally {
@@ -219,6 +242,47 @@ export default function NetworkPage() {
 
   function currentRules(list: SecurityListRow): RuleView[] {
     return ruleTab === "ingress" ? list.ingress : list.egress;
+  }
+
+  function openSubnetLists(subnet: SubnetRow) {
+    setSubnetTarget(subnet);
+    setSelectedSecurityListIds([...subnet.securityListIds]);
+  }
+
+  function toggleSubnetSecurityList(id: string) {
+    setSelectedSecurityListIds(previous => (
+      previous.includes(id)
+        ? previous.filter(item => item !== id)
+        : [...previous, id]
+    ));
+  }
+
+  async function submitSubnetSecurityLists() {
+    if (!subnetTarget) return;
+    if (selectedSecurityListIds.length === 0) {
+      toastDanger("至少選擇一份安全清單");
+      return;
+    }
+    setSavingSubnet(true);
+    try {
+      const response = await fetch(`/api/network/subnets/${encodeURIComponent(subnetTarget.id)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId,
+          region: regionFilter || undefined,
+          securityListIds: selectedSecurityListIds,
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      toast("子網安全清單已更新");
+      setSubnetTarget(null);
+      await loadNetwork(accountId, regionFilter);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "更新子網安全清單失敗");
+    } finally {
+      setSavingSubnet(false);
+    }
   }
 
   function openCreateListDialog() {
@@ -448,6 +512,11 @@ export default function NetworkPage() {
 
                     {expanded ? (
                       <div className="border-t border-divider px-4 py-3">
+                        <p className={`mb-3 text-xs ${list.subnets.length === 0 ? "text-warning" : "text-muted"}`}>
+                          {list.subnets.length === 0
+                            ? "未被任何子網使用：此清單的規則目前不生效。"
+                            : `使用中的子網：${list.subnets.map(subnet => `${subnet.name}${subnet.primary ? "（主要）" : ""}`).join("、")}`}
+                        </p>
                         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                           <div className="flex gap-1">
                             <Button
@@ -659,6 +728,57 @@ export default function NetworkPage() {
 
       <Card>
         <Card.Header>
+          <Card.Title>子網（{subnets.length}）</Card.Title>
+        </Card.Header>
+        <Card.Content>
+          <NoSsr>
+            <Table.Root>
+              <Table.Content aria-label="子網清單">
+                <Table.Header>
+                  <Table.Column>名稱</Table.Column>
+                  <Table.Column>VCN</Table.Column>
+                  <Table.Column>CIDR</Table.Column>
+                  <Table.Column>可用域</Table.Column>
+                  <Table.Column>安全清單</Table.Column>
+                  <Table.Column>操作</Table.Column>
+                </Table.Header>
+                <Table.Body>
+                  {subnets.map(subnet => (
+                    <Table.Row key={subnet.id}>
+                      <Table.Cell>
+                        <span className="block max-w-[220px] truncate text-sm" title={subnet.name}>{subnet.name}</span>
+                      </Table.Cell>
+                      <Table.Cell className="text-xs">{subnet.vcnName || "—"}</Table.Cell>
+                      <Table.Cell><span className="font-mono text-xs">{subnet.cidrBlock || "—"}</span></Table.Cell>
+                      <Table.Cell className="max-w-[160px] text-xs">
+                        <span className="block truncate" title={subnet.availabilityDomain}>{subnet.availabilityDomain || "—"}</span>
+                      </Table.Cell>
+                      <Table.Cell className="max-w-[260px] text-xs">
+                        <span className="block truncate" title={subnet.securityListNames.join("、")}>
+                          {subnet.securityListNames.length > 0
+                            ? subnet.securityListNames.map((name, index) => `${name}${index === 0 ? "（主要）" : ""}`).join("、")
+                            : "—"}
+                        </span>
+                      </Table.Cell>
+                      <Table.Cell>
+                        <Button size="sm" variant="secondary" onPress={() => openSubnetLists(subnet)}>
+                          更改安全清單
+                        </Button>
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table.Content>
+            </Table.Root>
+          </NoSsr>
+          {subnets.length === 0 ? (
+            <p className="py-3 text-center text-xs text-muted">{loading ? "載入中…" : "此區域沒有子網"}</p>
+          ) : null}
+        </Card.Content>
+      </Card>
+
+      <Card>
+        <Card.Header>
           <Card.Title>VCN</Card.Title>
         </Card.Header>
         <Card.Content>
@@ -704,6 +824,43 @@ export default function NetworkPage() {
           ) : null}
         </Card.Content>
       </Card>
+
+      {/* 更改子網安全清單 */}
+      <ConfirmDialog
+        open={subnetTarget !== null}
+        onOpenChange={open => { if (!open) setSubnetTarget(null); }}
+        title={`更改子網安全清單${subnetTarget ? `：${subnetTarget.name}` : ""}`}
+        confirmLabel={savingSubnet ? "儲存中…" : "儲存"}
+        pending={savingSubnet}
+        onConfirm={() => void submitSubnetSecurityLists()}
+      >
+        {subnetTarget ? (
+          <div className="grid gap-3 text-sm">
+            <p className="text-xs text-muted">
+              只能選擇與此子網同一 VCN 的安全清單；勾選順序中第一份為主要清單，套用到子網內所有機器。
+            </p>
+            <div className="grid gap-2">
+              {lists
+                .filter(list => list.vcnId === subnetTarget.vcnId)
+                .map(list => {
+                  const checked = selectedSecurityListIds.includes(list.id);
+                  const primary = selectedSecurityListIds[0] === list.id;
+                  return (
+                    <label key={list.id} className="flex items-center gap-2 rounded-md border border-divider p-2 text-sm">
+                      <Checkbox checked={checked} onCheckedChange={() => toggleSubnetSecurityList(list.id)} />
+                      <span className="min-w-0 flex-1 truncate" title={list.name}>{list.name}</span>
+                      {primary ? <Chip size="sm" variant="primary">主要</Chip> : null}
+                    </label>
+                  );
+                })}
+            </div>
+            {lists.filter(list => list.vcnId === subnetTarget.vcnId).length === 0 ? (
+              <p className="text-xs text-warning">此 VCN 沒有可用的安全清單，請先建立。</p>
+            ) : null}
+            <p className="text-[11px] text-muted">至少勾選一份。變更會立即套用，可能短暫影響既有連線。</p>
+          </div>
+        ) : null}
+      </ConfirmDialog>
 
       {/* 新增安全清單 */}
       <ConfirmDialog

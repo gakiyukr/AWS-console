@@ -3,7 +3,7 @@
 // OCI 虛擬網路管理：安全清單規則（入站/出站）的檢視與 CRUD、VCN 刪除。
 // 規則的新增/刪除以整份安全清單更新送回 OCI（OCI 無單條規則 API）。
 import { useCallback, useEffect, useState } from "react";
-import { RefreshCw, Plus, Trash2 } from "lucide-react";
+import { RefreshCw, Plus, Trash2, Pencil } from "lucide-react";
 import { toast } from "@heroui/react/toast";
 import { Button } from "@heroui/react/button";
 import { Card } from "@heroui/react/card";
@@ -34,6 +34,7 @@ interface RuleView {
   icmpType: number | null
   icmpCode: number | null
   description: string
+  targetType: string
   stateless: boolean
   direction: "ingress" | "egress"
 }
@@ -78,11 +79,14 @@ const PROTOCOL_LABELS: Record<string, string> = {
   "6": "TCP",
   "17": "UDP",
   "1": "ICMP",
+  "58": "ICMPv6",
   all: "全部",
 };
 
 const EMPTY_RULE_FORM = {
   protocol: "6",
+  protocolNumber: "",
+  targetType: "CIDR_BLOCK",
   cidr: "0.0.0.0/0",
   portMin: "",
   portMax: "",
@@ -93,7 +97,7 @@ const EMPTY_RULE_FORM = {
 };
 
 function protocolLabel(protocol: string) {
-  return PROTOCOL_LABELS[protocol] || protocol || "—";
+  return PROTOCOL_LABELS[protocol] || (protocol ? `協議 ${protocol}` : "—");
 }
 
 function rulePortText(rule: RuleView) {
@@ -123,6 +127,10 @@ export default function NetworkPage() {
   const [ruleFormListId, setRuleFormListId] = useState<string | null>(null);
   const [ruleForm, setRuleForm] = useState(EMPTY_RULE_FORM);
   const [savingRule, setSavingRule] = useState(false);
+  const [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(null);
+  const [renameListId, setRenameListId] = useState<string | null>(null);
+  const [renameName, setRenameName] = useState("");
+  const [savingListName, setSavingListName] = useState(false);
 
   // 子網安全清單變更
   const [subnetTarget, setSubnetTarget] = useState<SubnetRow | null>(null);
@@ -320,6 +328,48 @@ export default function NetworkPage() {
     }
   }
 
+  async function submitRenameList(list: SecurityListRow) {
+    const name = renameName.trim();
+    if (!name || name.length > 255) {
+      toastDanger("安全清單名稱必須為 1 至 255 個字元。");
+      return;
+    }
+    setSavingListName(true);
+    try {
+      const response = await fetch(`/api/network/security-lists/${encodeURIComponent(list.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId, region: regionFilter || undefined, name }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      toast("安全清單名稱已更新");
+      setRenameListId(null);
+      await loadNetwork(accountId, regionFilter);
+    } catch (error) {
+      toastDanger(error instanceof Error ? error.message : "更新安全清單名稱失敗");
+    } finally {
+      setSavingListName(false);
+    }
+  }
+
+  function beginEditRule(list: SecurityListRow, direction: "ingress" | "egress", index: number, rule: RuleView) {
+    setRuleTab(direction);
+    setRuleFormListId(list.id);
+    setEditingRuleIndex(index);
+    setRuleForm({
+      protocol: !["6", "17", "1", "58", "all"].includes(rule.protocol) ? "custom" : rule.protocol,
+      protocolNumber: !["6", "17", "1", "58", "all"].includes(rule.protocol) ? rule.protocol : "",
+      targetType: rule.targetType || "CIDR_BLOCK",
+      cidr: direction === "ingress" ? rule.source : rule.destination,
+      portMin: rule.portMin === null ? "" : String(rule.portMin),
+      portMax: rule.portMax === null ? "" : String(rule.portMax),
+      icmpType: rule.icmpType === null ? "" : String(rule.icmpType),
+      icmpCode: rule.icmpCode === null ? "" : String(rule.icmpCode),
+      description: "",
+      stateless: rule.stateless,
+    });
+  }
+
   async function submitDeleteList() {
     if (!listToDelete) return;
     setDeletingList(true);
@@ -346,16 +396,18 @@ export default function NetworkPage() {
     if (!ruleFormListId) return;
     setSavingRule(true);
     try {
+      const protocol = ruleForm.protocol === "custom" ? ruleForm.protocolNumber.trim() : ruleForm.protocol;
       const body: Record<string, unknown> = {
         accountId,
         region: regionFilter || undefined,
         direction: ruleTab,
-        protocol: ruleForm.protocol,
+        protocol,
         cidr: ruleForm.cidr.trim(),
-        description: ruleForm.description.trim() || undefined,
+        targetType: ruleForm.targetType,
         stateless: ruleForm.stateless,
       };
-      if (ruleForm.protocol === "6" || ruleForm.protocol === "17") {
+      if (editingRuleIndex !== null) body.index = editingRuleIndex;
+      if (protocol === "6" || protocol === "17") {
         if (ruleForm.portMin) body.portMin = Number(ruleForm.portMin);
         if (ruleForm.portMax) body.portMax = Number(ruleForm.portMax);
         if (!ruleForm.portMin && !ruleForm.portMax) {
@@ -363,23 +415,26 @@ export default function NetworkPage() {
           body.portMax = 65535;
         }
       }
-      if (ruleForm.protocol === "1") {
+      if (protocol === "1" || protocol === "58") {
         if (ruleForm.icmpType) body.icmpType = Number(ruleForm.icmpType);
         if (ruleForm.icmpCode) body.icmpCode = Number(ruleForm.icmpCode);
       }
       const response = await fetch(`/api/network/security-lists/${encodeURIComponent(ruleFormListId)}/rules`, {
-        method: "POST",
+        method: editingRuleIndex === null ? "POST" : "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
       if (!response.ok) throw new Error(await readError(response));
-      const payload = await readJson<{ added: boolean }>(response);
-      toast(payload.added ? "規則已新增" : "相同規則已存在，未重複新增");
+      if (editingRuleIndex === null) {
+        const payload = await readJson<{ added: boolean }>(response);
+        toast(payload.added ? "規則已新增" : "相同規則已存在，未重複新增");
+      } else toast("規則已更新");
       setRuleFormListId(null);
+      setEditingRuleIndex(null);
       setRuleForm(EMPTY_RULE_FORM);
       await loadNetwork(accountId, regionFilter);
     } catch (error) {
-      toastDanger(error instanceof Error ? error.message : "新增規則失敗");
+      toastDanger(error instanceof Error ? error.message : "儲存規則失敗");
     } finally {
       setSavingRule(false);
     }
@@ -512,6 +567,13 @@ export default function NetworkPage() {
                         <span className="text-xs text-muted">{expanded ? "收起" : "展開"}</span>
                       </div>
                     </button>
+                    {renameListId === list.id ? (
+                      <div className="flex gap-2 px-4 pb-3" onClick={event => event.stopPropagation()}>
+                        <Input aria-label="安全清單名稱" value={renameName} onChange={event => setRenameName(event.target.value)} />
+                        <Button size="sm" variant="primary" isDisabled={savingListName} onPress={() => void submitRenameList(list)}>{savingListName ? "儲存中…" : "儲存名稱"}</Button>
+                        <Button size="sm" variant="secondary" onPress={() => setRenameListId(null)}>取消</Button>
+                      </div>
+                    ) : null}
 
                     {expanded ? (
                       <div className="border-t border-divider px-4 py-3">
@@ -538,28 +600,27 @@ export default function NetworkPage() {
                             </Button>
                           </div>
                           <div className="flex flex-wrap gap-1">
+                            <Button size="sm" variant="secondary" onPress={() => { setRenameName(list.name); setRenameListId(renameListId === list.id ? null : list.id); }}>
+                              改名
+                            </Button>
                             <Button
                               size="sm"
                               variant="secondary"
                               onPress={() => {
                                 if (ruleFormListId === list.id) {
                                   setRuleFormListId(null);
+                                  setEditingRuleIndex(null);
                                   return;
                                 }
                                 setRuleForm(EMPTY_RULE_FORM);
+                                setEditingRuleIndex(null);
                                 setRuleFormListId(list.id);
                               }}
                             >
                               <Plus aria-hidden size={14} />
                               {ruleFormListId === list.id ? "取消新增" : "新增規則"}
                             </Button>
-                            <Button
-                              size="sm"
-                              variant="danger"
-                              onPress={() => setListToDelete(list)}
-                            >
-                              刪除此清單
-                            </Button>
+                            <Button size="sm" variant="danger" onPress={() => setListToDelete(list)}>刪除此清單</Button>
                           </div>
                         </div>
 
@@ -567,7 +628,6 @@ export default function NetworkPage() {
                           <div className="mb-3 grid gap-3 rounded-md border border-divider bg-surface-secondary/40 p-3">
                             <div className="grid gap-3 md:grid-cols-2">
                               <div className="grid gap-1">
-                                <Label htmlFor="rule-protocol">協議</Label>
                                 <CustomSelect
                                   id="rule-protocol"
                                   value={ruleForm.protocol}
@@ -575,21 +635,41 @@ export default function NetworkPage() {
                                     { value: "6", label: "TCP" },
                                     { value: "17", label: "UDP" },
                                     { value: "1", label: "ICMP" },
+                                    { value: "58", label: "ICMPv6" },
                                     { value: "all", label: "全部" },
+                                    { value: "custom", label: "自訂協議編號" },
                                   ]}
                                   onChange={value => setRuleForm(prev => ({ ...prev, protocol: value }))}
                                 />
                               </div>
+                              {ruleForm.protocol === "custom" ? (
+                                <div className="grid gap-1">
+                                  <Label htmlFor="rule-protocol-number">協議編號（0-255）</Label>
+                                  <Input id="rule-protocol-number" type="number" min={0} max={255} value={ruleForm.protocolNumber} onChange={event => setRuleForm(prev => ({ ...prev, protocolNumber: event.target.value }))} />
+                                </div>
+                              ) : null}
                               <div className="grid gap-1">
-                                <Label htmlFor="rule-cidr">{ruleTab === "ingress" ? "來源 CIDR" : "目標 CIDR"}</Label>
+                                <Label htmlFor="rule-target-type">目標類型</Label>
+                                <CustomSelect
+                                  id="rule-target-type"
+                                  value={ruleForm.targetType}
+                                  options={[
+                                    { value: "CIDR_BLOCK", label: "CIDR（IPv4／IPv6）" },
+                                    { value: "SERVICE_CIDR_BLOCK", label: "OCI Service CIDR" },
+                                  ]}
+                                  onChange={value => setRuleForm(prev => ({ ...prev, targetType: value }))}
+                                />
+                              </div>
+                              <div className="grid gap-1">
+                                <Label htmlFor="rule-cidr">{ruleTab === "ingress" ? "來源" : "目標"}{ruleForm.targetType === "SERVICE_CIDR_BLOCK" ? " OCI Service CIDR 標籤" : " CIDR"}</Label>
                                 <Input
                                   id="rule-cidr"
                                   value={ruleForm.cidr}
-                                  placeholder="0.0.0.0/0"
+                                  placeholder={ruleForm.targetType === "SERVICE_CIDR_BLOCK" ? "All <region> Services in Oracle Services Network" : "0.0.0.0/0 或 ::/0"}
                                   onChange={event => setRuleForm(prev => ({ ...prev, cidr: event.target.value }))}
                                 />
                               </div>
-                            </div>
+                              </div>
                             {ruleForm.protocol === "6" || ruleForm.protocol === "17" ? (
                               <div className="grid gap-3 md:grid-cols-2">
                                 <div className="grid gap-1">
@@ -618,39 +698,18 @@ export default function NetworkPage() {
                                 </div>
                               </div>
                             ) : null}
-                            {ruleForm.protocol === "1" ? (
+                            {ruleForm.protocol === "1" || ruleForm.protocol === "58" || (ruleForm.protocol === "custom" && ruleForm.protocolNumber === "58") ? (
                               <div className="grid gap-3 md:grid-cols-2">
                                 <div className="grid gap-1">
                                   <Label htmlFor="rule-icmp-type">ICMP Type</Label>
-                                  <Input
-                                    id="rule-icmp-type"
-                                    type="number"
-                                    value={ruleForm.icmpType}
-                                    placeholder="3"
-                                    onChange={event => setRuleForm(prev => ({ ...prev, icmpType: event.target.value }))}
-                                  />
+                                  <Input id="rule-icmp-type" type="number" min={0} max={255} value={ruleForm.icmpType} placeholder="3" onChange={event => setRuleForm(prev => ({ ...prev, icmpType: event.target.value }))} />
                                 </div>
                                 <div className="grid gap-1">
                                   <Label htmlFor="rule-icmp-code">ICMP Code</Label>
-                                  <Input
-                                    id="rule-icmp-code"
-                                    type="number"
-                                    value={ruleForm.icmpCode}
-                                    placeholder="4"
-                                    onChange={event => setRuleForm(prev => ({ ...prev, icmpCode: event.target.value }))}
-                                  />
+                                  <Input id="rule-icmp-code" type="number" min={0} max={255} value={ruleForm.icmpCode} placeholder="4" onChange={event => setRuleForm(prev => ({ ...prev, icmpCode: event.target.value }))} />
                                 </div>
                               </div>
                             ) : null}
-                            <div className="grid gap-1">
-                              <Label htmlFor="rule-description">描述（可選）</Label>
-                              <Input
-                                id="rule-description"
-                                value={ruleForm.description}
-                                placeholder="例：允許 HTTPS"
-                                onChange={event => setRuleForm(prev => ({ ...prev, description: event.target.value }))}
-                              />
-                            </div>
                             <div className="flex items-center justify-between rounded-md border border-divider p-3">
                               <div className="space-y-0.5">
                                 <Label htmlFor="rule-stateless" className="text-sm font-medium cursor-pointer">Stateless 規則</Label>
@@ -663,11 +722,11 @@ export default function NetworkPage() {
                               />
                             </div>
                             <div className="flex justify-end gap-2">
-                              <Button size="sm" variant="secondary" onPress={() => setRuleFormListId(null)}>
+                              <Button size="sm" variant="secondary" onPress={() => { setRuleFormListId(null); setEditingRuleIndex(null); }}>
                                 取消
                               </Button>
                               <Button size="sm" variant="primary" isDisabled={savingRule} onPress={() => void submitAddRule()}>
-                                {savingRule ? "新增中…" : "新增規則"}
+                                {savingRule ? "儲存中…" : editingRuleIndex === null ? "新增規則" : "儲存變更"}
                               </Button>
                             </div>
                           </div>
@@ -691,6 +750,7 @@ export default function NetworkPage() {
                                     <Table.Cell>{protocolLabel(rule.protocol)}</Table.Cell>
                                     <Table.Cell>
                                       <span className="font-mono text-xs">{ruleTarget(rule)}</span>
+                                      {rule.targetType === "SERVICE_CIDR_BLOCK" ? <span className="ml-1 text-muted">（OCI Service CIDR）</span> : null}
                                     </Table.Cell>
                                     <Table.Cell className="text-xs">{rulePortText(rule)}</Table.Cell>
                                     <Table.Cell className="text-xs">
@@ -701,6 +761,9 @@ export default function NetworkPage() {
                                     </Table.Cell>
                                     <Table.Cell className="text-xs">{rule.stateless ? "是" : "否"}</Table.Cell>
                                     <Table.Cell>
+                                      <Button size="sm" variant="ghost" aria-label="編輯規則" onPress={() => beginEditRule(list, ruleTab, index, rule)}>
+                                        <Pencil aria-hidden size={14} />
+                                      </Button>
                                       <Button
                                         size="sm"
                                         variant="ghost"

@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 // OCI Network 呼叫：VNIC／公網 IP／IPv6 開通／Security List 防火牆。
 // 長操作函式接受 emit（progress 事件推送）回呼，供 SSE 路由回報進度；
 // 冪等性：每步先查詢確認，已完成的步驟直接跳過。
@@ -783,33 +784,36 @@ export async function initializeNetwork(ctx, options) {
 
 /**
  * 把使用者輸入的規則轉為 OCI SecurityRule 形態。
- * protocol：6/tcp、17/udp、1/icmp、all。
- * @param {{ protocol?: string, cidr?: string, portMin?: number, portMax?: number,
- *   icmpType?: number, icmpCode?: number, description?: string, stateless?: boolean }} input
+ * @param {{ protocol?: string, cidr?: string, targetType?: string, sourceType?: string, destinationType?: string, portMin?: number, portMax?: number,
+ *   icmpType?: number, icmpCode?: number, stateless?: boolean }} input
  * @param {"ingress" | "egress"} direction
  */
 export function buildSecurityRule(input, direction) {
-  const raw = String(input?.protocol || "").toLowerCase();
-  const protocol = raw === "tcp" || raw === "6" ? "6"
-    : raw === "udp" || raw === "17" ? "17"
-    : raw === "icmp" || raw === "1" ? "1"
-    : raw === "all" || raw === "0" || raw === "" ? "all"
-    : "";
-  if (!protocol) {
-    throw new OciApiError("協議無效（可用 tcp/udp/icmp/all）", 400);
+  const raw = String(input?.protocol ?? "").toLowerCase();
+  const protocol = raw === "tcp" ? "6" : raw === "udp" ? "17" : raw === "icmp" ? "1"
+    : raw === "icmpv6" ? "58" : raw === "all" ? "all" : raw;
+  if (protocol !== "all" && (!/^\d+$/.test(protocol) || Number(protocol) > 255)) {
+    throw new OciApiError("協議無效（可用 TCP/UDP/ICMP/ICMPv6/all 或 0-255 的協議編號）", 400);
   }
+
   const cidr = String(input?.cidr || "").trim();
-  if (!/^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(cidr)) {
-    throw new OciApiError("來源/目標 CIDR 格式無效", 400);
+  const targetType = String(input?.targetType ?? input?.sourceType ?? input?.destinationType ?? "CIDR_BLOCK").toUpperCase();
+  if (targetType !== "CIDR_BLOCK" && targetType !== "SERVICE_CIDR_BLOCK") {
+    throw new OciApiError("安全清單規則僅支援 CIDR_BLOCK 或 SERVICE_CIDR_BLOCK 目標", 400);
+  }
+  if (!cidr) throw new OciApiError("來源/目標 CIDR 或服務標籤不可空白", 400);
+  if (targetType === "CIDR_BLOCK") {
+    const parts = cidr.split("/");
+    const addressType = isIP(parts[0]);
+    const prefix = parts.length === 1 ? (addressType === 4 ? 32 : 128) : Number(parts[1]);
+    if (parts.length > 2 || !addressType || !/^\d+$/.test(parts[1] ?? String(prefix))
+      || !Number.isInteger(prefix) || prefix < 0 || prefix > (addressType === 4 ? 32 : 128)) {
+      throw new OciApiError("來源/目標 CIDR 格式無效", 400);
+    }
   }
 
   const rule = { protocol };
-  if (input?.description) {
-    rule.description = String(input.description).slice(0, 255);
-  }
-  if (input?.stateless) {
-    rule.isStateless = true;
-  }
+  if (input?.stateless) rule.isStateless = true;
 
   if (protocol === "6" || protocol === "17") {
     const min = Number(input?.portMin ?? input?.portMax ?? 0);
@@ -820,33 +824,34 @@ export function buildSecurityRule(input, direction) {
     const options = { destinationPortRange: { min, max } };
     if (protocol === "6") rule.tcpOptions = options;
     else rule.udpOptions = options;
-  } else if (protocol === "1") {
+  } else if (protocol === "1" || protocol === "58") {
     const type = Number(input?.icmpType ?? 3);
     const code = Number(input?.icmpCode ?? 4);
-    if (!Number.isInteger(type) || !Number.isInteger(code)) {
-      throw new OciApiError("ICMP type/code 無效", 400);
+    if (!Number.isInteger(type) || !Number.isInteger(code) || type < 0 || type > 255 || code < 0 || code > 255) {
+      throw new OciApiError("ICMP type/code 無效（0-255）", 400);
     }
     rule.icmpOptions = { type, code };
   }
 
   if (direction === "ingress") {
     rule.source = cidr;
-    rule.sourceType = "CIDR_BLOCK";
+    rule.sourceType = targetType;
   } else {
     rule.destination = cidr;
-    rule.destinationType = "CIDR_BLOCK";
+    rule.destinationType = targetType;
   }
   return rule;
 }
 
-/** 規則比對鍵：方向 + 協議 + CIDR + 埠範圍/ICMP，用於去重。 */
+/** 規則比對鍵：方向 + 協議 + 目標型別與值 + 埠範圍/ICMP，用於去重。 */
 export function securityRuleKey(rule) {
   const direction = rule?.source !== undefined ? "in" : "out";
   const endpoint = String(rule?.source ?? rule?.destination ?? "");
+  const targetType = String(rule?.sourceType ?? rule?.destinationType ?? "CIDR_BLOCK");
   const portRange = rule?.tcpOptions?.destinationPortRange || rule?.udpOptions?.destinationPortRange;
   const ports = portRange ? `ports:${portRange.min ?? 0}-${portRange.max ?? 65535}` : "";
   const icmp = rule?.icmpOptions ? `icmp:${rule.icmpOptions.type ?? "*"}:${rule.icmpOptions.code ?? "*"}` : "";
-  return `${String(rule?.protocol || "")}|${endpoint}|${direction}|${ports}|${icmp}`;
+  return `${String(rule?.protocol || "")}|${targetType}|${endpoint}|${direction}|${ports}|${icmp}`;
 }
 
 /** 列出 compartment 內的安全清單（分頁）。 */
@@ -895,6 +900,40 @@ export async function deleteSecurityList(ctx, securityListId) {
     privateKeyPem: ctx.privateKeyPem,
     method: "DELETE",
     path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+  });
+}
+/** 更新安全清單名稱並保留 VCN、compartment 與所有規則。 */
+export async function renameSecurityList(ctx, securityListId, name) {
+  const current = await getSecurityList(ctx, securityListId);
+  if (!current) throw new OciApiError("安全清單不存在", 404);
+  return request(ctx)({
+    method: "PUT",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+    body: {
+      displayName: name,
+      compartmentId: current.compartmentId,
+      vcnId: current.vcnId,
+      ingressSecurityRules: Array.isArray(current.ingressSecurityRules) ? current.ingressSecurityRules : [],
+      egressSecurityRules: Array.isArray(current.egressSecurityRules) ? current.egressSecurityRules : [],
+    },
+  });
+}
+
+/** 依索引替換單條規則，保留清單其餘規則與另一方向。 */
+export async function editSecurityRuleByIndex(ctx, securityListId, direction, index, input) {
+  if (direction !== "ingress" && direction !== "egress") throw new OciApiError("規則方向無效", 400);
+  const api = request(ctx);
+  const current = await api({ method: "GET", path: `/20160918/securityLists/${encodeURIComponent(securityListId)}` });
+  if (!current) throw new OciApiError("安全清單不存在", 404);
+  const ingress = Array.isArray(current.ingressSecurityRules) ? [...current.ingressSecurityRules] : [];
+  const egress = Array.isArray(current.egressSecurityRules) ? [...current.egressSecurityRules] : [];
+  const target = direction === "egress" ? egress : ingress;
+  if (!Number.isInteger(index) || index < 0 || index >= target.length) throw new OciApiError("規則索引不存在", 400);
+  target[index] = buildSecurityRule(input, direction);
+  await api({
+    method: "PUT",
+    path: `/20160918/securityLists/${encodeURIComponent(securityListId)}`,
+    body: { ingressSecurityRules: ingress, egressSecurityRules: egress },
   });
 }
 
@@ -1005,11 +1044,12 @@ export function toSecurityRuleView(rule, direction) {
     protocol: String(rule?.protocol ?? ""),
     source: rule?.source ? String(rule.source) : "",
     destination: rule?.destination ? String(rule.destination) : "",
+    targetType: String(rule?.sourceType ?? rule?.destinationType ?? "CIDR_BLOCK"),
     portMin: portRange?.min ?? null,
     portMax: portRange?.max ?? null,
     icmpType: rule?.icmpOptions?.type ?? null,
     icmpCode: rule?.icmpOptions?.code ?? null,
-    description: String(rule?.description || ""),
+    description: "",
     stateless: rule?.isStateless === true,
     direction,
   };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-
-import { buildSecurityRule, securityRuleKey } from "../src/server/utils/oci-network.js";
+import { generateKeyPairSync } from "node:crypto";
+import { buildSecurityRule, editSecurityRuleByIndex, securityRuleKey } from "../src/server/utils/oci-network.js";
 
 test("buildSecurityRule 組出 TCP 入站規則（埠範圍）", () => {
   const rule = buildSecurityRule(
@@ -12,7 +12,7 @@ test("buildSecurityRule 組出 TCP 入站規則（埠範圍）", () => {
   assert.equal(rule.source, "0.0.0.0/0");
   assert.equal(rule.sourceType, "CIDR_BLOCK");
   assert.deepEqual(rule.tcpOptions, { destinationPortRange: { min: 22, max: 22 } });
-  assert.equal(rule.description, "SSH");
+  assert.equal(rule.description, undefined);
   assert.equal(rule.destination, undefined);
 });
 
@@ -48,6 +48,35 @@ test("buildSecurityRule 拒絕無效協議、CIDR 與埠範圍", () => {
   );
 });
 
+test("buildSecurityRule 序列化 Service CIDR，保留 CIDR 目標型別", () => {
+  const serviceIngress = buildSecurityRule({ protocol: "tcp", cidr: "All iad Services In Oracle Services Network", targetType: "SERVICE_CIDR_BLOCK", portMin: 443, portMax: 443 }, "ingress");
+  assert.equal(serviceIngress.source, "All iad Services In Oracle Services Network");
+  assert.equal(serviceIngress.sourceType, "SERVICE_CIDR_BLOCK");
+  assert.equal(serviceIngress.description, undefined);
+
+  const serviceEgress = buildSecurityRule({ protocol: "all", cidr: "All iad Services In Oracle Services Network", targetType: "SERVICE_CIDR_BLOCK" }, "egress");
+  assert.equal(serviceEgress.destinationType, "SERVICE_CIDR_BLOCK");
+
+  const cidr = buildSecurityRule({ protocol: "all", cidr: "2001:db8::/32" }, "ingress");
+  assert.equal(cidr.sourceType, "CIDR_BLOCK");
+});
+
+test("buildSecurityRule 支援 ICMPv6 與自訂協議並拒絕無效值", () => {
+  const icmpv6 = buildSecurityRule({ protocol: "58", cidr: "::/0", icmpType: 128, icmpCode: 0, stateless: true }, "ingress");
+  assert.equal(icmpv6.protocol, "58");
+  assert.deepEqual(icmpv6.icmpOptions, { type: 128, code: 0 });
+  assert.equal(icmpv6.isStateless, true);
+
+  assert.equal(buildSecurityRule({ protocol: 0, cidr: "0.0.0.0/0" }, "egress").protocol, "0");
+  assert.throws(() => buildSecurityRule({ protocol: "256", cidr: "0.0.0.0/0" }, "ingress"), /協議/);
+  assert.throws(() => buildSecurityRule({ protocol: "58", cidr: "::/0", icmpType: 256 }, "ingress"), /ICMP/);
+});
+
+test("buildSecurityRule 拒絕 Security List 的 NSG 來源或目標型別", () => {
+  assert.throws(() => buildSecurityRule({ protocol: "all", cidr: "ocid1.networksecuritygroup.test", targetType: "NETWORK_SECURITY_GROUP" }, "ingress"), /安全清單/);
+  assert.throws(() => buildSecurityRule({ protocol: "all", cidr: "ocid1.networksecuritygroup.test", destinationType: "NETWORK_SECURITY_GROUP" }, "egress"), /安全清單/);
+});
+
 test("securityRuleKey 對相同語意規則產生一致鍵、不同規則不同鍵", () => {
   const a = buildSecurityRule({ protocol: "tcp", cidr: "0.0.0.0/0", portMin: 443, portMax: 443 }, "ingress");
   const b = buildSecurityRule({ protocol: "6", cidr: "0.0.0.0/0", portMin: 443, portMax: 443 }, "ingress");
@@ -63,4 +92,39 @@ test("securityRuleKey 對相同語意規則產生一致鍵、不同規則不同�
   // 不同 CIDR 不同鍵
   const d = buildSecurityRule({ protocol: "tcp", cidr: "10.0.0.0/8", portMin: 443, portMax: 443 }, "ingress");
   assert.notEqual(securityRuleKey(a), securityRuleKey(d));
+});
+
+test("editSecurityRuleByIndex 替換一條規則並保留其他方向與同方向規則", async () => {
+  const ingress = [
+    { protocol: "6", source: "10.0.0.0/8", tcpOptions: { destinationPortRange: { min: 80, max: 80 } } },
+    { protocol: "17", source: "192.168.0.0/16", udpOptions: { destinationPortRange: { min: 53, max: 53 } } },
+  ];
+  const egress = [{ protocol: "all", destination: "0.0.0.0/0", isStateless: true }];
+  let putBody;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    if (init.method === "GET") return new Response(JSON.stringify({ ingressSecurityRules: ingress, egressSecurityRules: egress }));
+    putBody = JSON.parse(init.body);
+    return new Response("{}", { status: 200 });
+  };
+  const privateKeyPem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
+  const ctx = {
+    account: { region: "us-ashburn-1", tenancyOcid: "tenancy", userOcid: "user", fingerprint: "fingerprint" },
+    privateKeyPem,
+  };
+  try {
+    await editSecurityRuleByIndex(ctx, "ocid1.securitylist.test", "ingress", 0, {
+      protocol: "tcp", cidr: "10.1.0.0/16", portMin: 443, portMax: 443, stateless: true,
+    });
+    await assert.rejects(editSecurityRuleByIndex(ctx, "ocid1.securitylist.test", "ingress", 2, {}), /索引/);
+    await assert.rejects(editSecurityRuleByIndex(ctx, "ocid1.securitylist.test", "invalid", 0, {}), /方向/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(putBody.ingressSecurityRules[0], {
+    protocol: "6", isStateless: true, tcpOptions: { destinationPortRange: { min: 443, max: 443 } },
+    source: "10.1.0.0/16", sourceType: "CIDR_BLOCK",
+  });
+  assert.deepEqual(putBody.ingressSecurityRules[1], ingress[1]);
+  assert.deepEqual(putBody.egressSecurityRules, egress);
 });

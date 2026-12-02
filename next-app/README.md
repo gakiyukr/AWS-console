@@ -25,6 +25,10 @@
   機器以 `machines.platform`（ec2 / lightsail）區分，狀態查詢與電源操作
   依平台分流（Lightsail 走 GetInstances／StartInstance／StopInstance／
   RebootInstance／DeleteInstance）；Lightsail 不支援「更換公網 IP」。
+- AWS EC2 防火牆（`/security-groups`）：依帳號、Region、VPC 管理 Security Groups，
+  支援群組建立／刪除與入站／出站規則 CRUD（IPv4／IPv6 CIDR、Managed Prefix List、
+  Security Group 參照）；可檢視並替換既有 ENI 的群組集合。
+
 - Oracle Cloud（OCI）整合：執行個體列表（即時 + 自訂別名）、五種電源操作
   （含強制關機／重啟）、更換臨時公網 IP（v4，可指定目標網段並自動重試）、
   一鍵 IPv6 開通（VCN /56 → 子網 /64 → 路由 → 安全清單 → VNIC 指派）、
@@ -35,8 +39,9 @@
 - OCI 執行個體設定：修改 Flex 規格（OCPU／記憶體）、修改顯示名稱、透過
   Cloud Agent（Run Command）重置 root 密碼並啟用 SSH 密碼登入、引導卷
   列表／擴容／調整 VPUs/GB／刪除未掛載卷。
-- OCI 網路管理（`/network`）：安全清單規則的細粒度 CRUD（入站／出站、
-  TCP／UDP／ICMP／all、埠範圍）、VCN 刪除（需先清空子網）。
+- OCI 網路管理（`/network`）：Security List 建立／改名／刪除與規則 CRUD
+  （CIDR／Service CIDR、TCP／UDP／ICMP／ICMPv6／協定號／all、埠、Stateful／Stateless），
+  以及 VCN／子網管理與子網安全清單關聯。
 - OCI 換 IP 後可同步 Cloudflare DNS（完整 FQDN；域名需先在「設定 → DDNS」
   登錄，沿用其加密 Token 與 DNS-only/TTL 慣例）。
 - OCI 租戶管理（`/tenant`）：IAM 使用者列表／建立（可加入 Administrators）／
@@ -68,10 +73,11 @@ next-app/
 │   ├── ec2/             # EC2 機器總覽（含 WL 機器，帶 WL 標籤）；
 │   │                    #   new/ 為新增機器，內含切換分頁：一般 EC2 ↔ Wavelength EC2
 │   ├── lightsail/       # Lightsail 機器總覽；new/ 為新增機器表單
+│   ├── security-groups/ # AWS EC2 Security Group 與 ENI 群組關聯管理
 │   ├── wavelength/      # 舊網址轉址到 /ec2/new/wavelength
 │   ├── instances/       # OCI 執行個體總覽（9 操作）；new/ 為建立表單
 │   ├── reserved-ips/    # OCI 保留公網 IP 管理
-│   ├── network/         # OCI 網路（安全清單規則 CRUD、VCN 刪除）
+│   ├── network/         # OCI 網路（Security List 與子網關聯、VCN 管理）
 │   ├── tenant/          # OCI 租戶（IAM 使用者、域設定、套餐偵測）
 │   ├── observability/   # OCI 監控（流量、成本、配額）
 │   ├── accounts/        # AWS／OCI 帳號管理（分頁）
@@ -235,6 +241,34 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 Wavelength 初始化與部署流程另需 VPC、Subnet、Carrier Gateway、Route Table、
 Security Group 與 `ec2:RunInstances` 等權限；一般 EC2 部署亦需 `ec2:RunInstances`。
 
+AWS Security Group 管理另需下列 EC2 權限：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "ec2:DescribeVpcs",
+      "ec2:DescribeSecurityGroups",
+      "ec2:DescribeSecurityGroupRules",
+      "ec2:DescribeNetworkInterfaces",
+      "ec2:CreateSecurityGroup",
+      "ec2:DeleteSecurityGroup",
+      "ec2:AuthorizeSecurityGroupIngress",
+      "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:ModifySecurityGroupRules",
+      "ec2:ModifyNetworkInterfaceAttribute",
+      "ec2:RevokeSecurityGroupIngress",
+      "ec2:RevokeSecurityGroupEgress"
+    ],
+    "Resource": "*"
+  }]
+}
+```
+
+網路介面群組關聯功能會完整替換指定 ENI 的 Security Group 集合，至少需保留一個群組；更新前需確認新群組仍允許必要管理流量。
+
 啟用 IPv6（部署時勾選或一鍵開通）另需：
 
 ```json
@@ -353,6 +387,8 @@ Allow group <group> to inspect subscriptions in tenancy
   區域下拉一律讀快取。
 - `/api/ssh-keys`：部署用 SSH 公鑰庫的列表、新增（上限 50 把）與刪除。
 - `/api/ec2/*`：一般 EC2 的 Region、VPC、執行個體、作業系統選項與部署流程。
+- `/api/ec2/security-groups`：依 Region／VPC 列出與建立 Security Group；`/:id` 刪除群組；`/:id/rules` 新增、編輯與刪除入站／出站規則。
+- `/api/ec2/network-interfaces`：依 VPC 列出 ENI；`/:id/security-groups` 以完整群組集合更新 ENI。
 - `/api/lightsail/*`：Lightsail 的 Region、Blueprint、Bundle、執行個體清單
   （`instances`，供加入既有機器）與部署流程。
 - `/api/share-links`：分享連結（對外一鍵換 IP 公開頁）管理；建立時由伺服端
@@ -396,6 +432,7 @@ Allow group <group> to inspect subscriptions in tenancy
   `ListRegionSubscriptions`）。可綁出口代理（`proxyId`）。
 - `/api/reserved-ips`：OCI 保留公網 IP 列表／申請（支援多區域合併查詢與指定
   區域建立）；`/:id` PUT 綁定／解綁、DELETE 釋放。
+- `/api/network/security-lists`、`/api/network/vcns`、`/api/network/subnets`：OCI Security List、VCN 與子網管理；Security List 支援改名與規則 CRUD，子網可讀取／更新所關聯的安全清單，VCN／子網支援刪除。
 - `/api/captcha-settings`：多渠道人機驗證後臺——`GET` 回全部渠道狀態、`PUT` 儲存
   單一渠道（provider：cap／turnstile／hcaptcha）、`DELETE ?provider=` 移除。
 - `/api/logs`：可依 `account_id`、`action`、`status`、`limit` 讀取稽核日誌。

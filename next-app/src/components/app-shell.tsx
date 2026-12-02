@@ -14,6 +14,7 @@ import {
   Network,
   ScrollText,
   Server,
+  Shield,
   Settings,
   Share2,
   Users,
@@ -45,6 +46,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { href: "/ec2", label: "EC2", icon: Server },
       { href: "/lightsail", label: "Lightsail", icon: Zap },
+      { href: "/security-groups", label: "防火牆", icon: Shield },
     ],
   },
   {

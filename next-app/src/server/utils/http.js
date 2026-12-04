@@ -110,13 +110,29 @@ export function sseResponse(onStart) {
 /**
  * 解析 JSON 請求內容；格式錯誤回 null，由呼叫端決定錯誤語意。
  * Next.js Route Handler 傳入 Fetch Request。
+ * 第二參數 `{ maxBytes }` 提供公開端點的大小上限：超過即回 null
+ *（視同格式錯誤）。未給上限時維持原行為，直接使用 request.json()。
+ * @param {Request} request
+ * @param {{ maxBytes?: number }} [options]
  */
-export async function readJsonBody(request) {
+export async function readJsonBody(request, { maxBytes } = {}) {
   try {
-    if (typeof request?.json === "function") {
-      return await request.json();
+    const limit = Number(maxBytes);
+    if (!(limit > 0)) {
+      if (typeof request?.json === "function") {
+        return await request.json();
+      }
+      return null;
     }
-    return null;
+    if (typeof request?.text !== "function") {
+      return null;
+    }
+    const text = await request.text();
+    // TextEncoder 以 UTF-8 計算實際位元組數，避免多位元字元繞過上限
+    if (new TextEncoder().encode(text).byteLength > limit) {
+      return null;
+    }
+    return JSON.parse(text);
   } catch {
     return null;
   }

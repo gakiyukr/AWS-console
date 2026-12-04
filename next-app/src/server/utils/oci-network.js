@@ -843,7 +843,7 @@ export function buildSecurityRule(input, direction) {
   return rule;
 }
 
-/** 規則比對鍵：方向 + 協議 + 目標型別與值 + 埠範圍/ICMP，用於去重。 */
+/** 規則比對鍵：方向 + 協議 + 目標型別與值 + 埠範圍/ICMP + stateful/stateless，用於去重與定位。 */
 export function securityRuleKey(rule) {
   const direction = rule?.source !== undefined ? "in" : "out";
   const endpoint = String(rule?.source ?? rule?.destination ?? "");
@@ -851,27 +851,52 @@ export function securityRuleKey(rule) {
   const portRange = rule?.tcpOptions?.destinationPortRange || rule?.udpOptions?.destinationPortRange;
   const ports = portRange ? `ports:${portRange.min ?? 0}-${portRange.max ?? 65535}` : "";
   const icmp = rule?.icmpOptions ? `icmp:${rule.icmpOptions.type ?? "*"}:${rule.icmpOptions.code ?? "*"}` : "";
-  return `${String(rule?.protocol || "")}|${targetType}|${endpoint}|${direction}|${ports}|${icmp}`;
+  return `${String(rule?.protocol || "")}|${targetType}|${endpoint}|${direction}|${ports}|${icmp}|stateless:${rule?.isStateless === true}`;
 }
 
-/** 列出 compartment 內的安全清單（分頁）。 */
+// OCI 分頁：一次抓 1000 筆上限；Workers 子請求額度有限，追頁最多 20 頁。
+const OCI_PAGE_LIMIT = 1000;
+const OCI_MAX_PAGES = 20;
+
+/**
+ * 逐頁抓取 OCI 列表 API 並合併所有頁的項目。
+ * OCI 以回應標頭 opc-next-page 提供下一頁游標；為避免 Workers 子請求耗盡，
+ * 追頁上限 20 頁，超過即 console.warn 後停止（回傳已取得的部分）。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {string} path
+ * @param {Record<string, string>} [query] 可含初始 page 游標
+ * @returns {Promise<any[]>}
+ */
+export async function fetchAllOciPages(ctx, path, query = {}) {
+  const { page: initialPage, ...baseQuery } = query;
+  let page = typeof initialPage === "string" ? initialPage : "";
+  const items = [];
+  for (let fetched = 0; fetched < OCI_MAX_PAGES; fetched += 1) {
+    const response = await ociSignedFetch({
+      account: ctx.account,
+      privateKeyPem: ctx.privateKeyPem,
+      method: "GET",
+      path,
+      query: { ...baseQuery, limit: OCI_PAGE_LIMIT, ...(page ? { page } : {}) },
+    });
+    const body = await response.json();
+    if (Array.isArray(body)) items.push(...body);
+    const nextPage = response.headers.get("opc-next-page");
+    if (!nextPage) return items;
+    page = nextPage;
+  }
+  console.warn(`OCI 列表 ${path} 超過 ${OCI_MAX_PAGES} 頁上限，已停止追頁（已取得 ${items.length} 筆）`);
+  return items;
+}
+
+/** 列出 compartment 內的安全清單（自動合併所有分頁）。 */
 export async function listSecurityLists(ctx, options = {}) {
   const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
   const query = { compartmentId };
   if (options.vcnId) query.vcnId = options.vcnId;
   if (options.page) query.page = options.page;
-  const response = await ociSignedFetch({
-    account: ctx.account,
-    privateKeyPem: ctx.privateKeyPem,
-    method: "GET",
-    path: "/20160918/securityLists",
-    query,
-  });
-  const items = await response.json();
-  return {
-    items: Array.isArray(items) ? items : [],
-    nextPage: response.headers.get("opc-next-page"),
-  };
+  const items = await fetchAllOciPages(ctx, "/20160918/securityLists", query);
+  return { items, nextPage: null };
 }
 
 /**
@@ -919,8 +944,12 @@ export async function renameSecurityList(ctx, securityListId, name) {
   });
 }
 
-/** 依索引替換單條規則，保留清單其餘規則與另一方向。 */
-export async function editSecurityRuleByIndex(ctx, securityListId, direction, index, input) {
+/**
+ * 依規則鍵替換單條規則，保留清單其餘規則與另一方向。
+ * 以 securityRuleKey 定位而非陣列索引：背景刷新後索引會漂移，鍵值則穩定。
+ * 找不到鍵（規則已被改動）時回 409，要求前端重新載入。
+ */
+export async function editSecurityRuleByKey(ctx, securityListId, direction, ruleKey, input) {
   if (direction !== "ingress" && direction !== "egress") throw new OciApiError("規則方向無效", 400);
   const api = request(ctx);
   const current = await api({ method: "GET", path: `/20160918/securityLists/${encodeURIComponent(securityListId)}` });
@@ -928,7 +957,8 @@ export async function editSecurityRuleByIndex(ctx, securityListId, direction, in
   const ingress = Array.isArray(current.ingressSecurityRules) ? [...current.ingressSecurityRules] : [];
   const egress = Array.isArray(current.egressSecurityRules) ? [...current.egressSecurityRules] : [];
   const target = direction === "egress" ? egress : ingress;
-  if (!Number.isInteger(index) || index < 0 || index >= target.length) throw new OciApiError("規則索引不存在", 400);
+  const index = target.findIndex(existing => securityRuleKey(existing) === ruleKey);
+  if (index < 0) throw new OciApiError("規則已變更，請重新載入", 409);
   target[index] = buildSecurityRule(input, direction);
   await api({
     method: "PUT",
@@ -1009,8 +1039,12 @@ export async function addSecurityRule(ctx, securityListId, input) {
   return { added: true };
 }
 
-/** 依索引刪除單條規則（索引以 OCI 回傳順序為準）。 */
-export async function removeSecurityRuleByIndex(ctx, securityListId, direction, index) {
+/**
+ * 依規則鍵刪除單條規則（以 securityRuleKey 定位，避免背景刷新後刪錯）。
+ * 找不到鍵時回 409，要求前端重新載入。
+ */
+export async function removeSecurityRuleByKey(ctx, securityListId, direction, ruleKey) {
+  if (direction !== "ingress" && direction !== "egress") throw new OciApiError("規則方向無效", 400);
   const api = request(ctx);
   const current = await api({
     method: "GET",
@@ -1022,8 +1056,9 @@ export async function removeSecurityRuleByIndex(ctx, securityListId, direction, 
   const ingress = Array.isArray(current.ingressSecurityRules) ? [...current.ingressSecurityRules] : [];
   const egress = Array.isArray(current.egressSecurityRules) ? [...current.egressSecurityRules] : [];
   const target = direction === "egress" ? egress : ingress;
-  if (!Number.isInteger(index) || index < 0 || index >= target.length) {
-    throw new OciApiError("規則索引不存在", 400);
+  const index = target.findIndex(existing => securityRuleKey(existing) === ruleKey);
+  if (index < 0) {
+    throw new OciApiError("規則已變更，請重新載入", 409);
   }
   target.splice(index, 1);
   await api({
@@ -1041,6 +1076,7 @@ export async function removeSecurityRuleByIndex(ctx, securityListId, direction, 
 export function toSecurityRuleView(rule, direction) {
   const portRange = rule?.tcpOptions?.destinationPortRange || rule?.udpOptions?.destinationPortRange;
   return {
+    ruleKey: securityRuleKey(rule),
     protocol: String(rule?.protocol ?? ""),
     source: rule?.source ? String(rule.source) : "",
     destination: rule?.destination ? String(rule.destination) : "",
@@ -1057,43 +1093,23 @@ export function toSecurityRuleView(rule, direction) {
 
 // ─── VCN／子網管理（B：刪除）───────────────────────────────
 
-/** 列出 compartment 內的 VCN（分頁）。 */
+/** 列出 compartment 內的 VCN（自動合併所有分頁）。 */
 export async function listVcns(ctx, options = {}) {
   const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
   const query = { compartmentId };
   if (options.page) query.page = options.page;
-  const response = await ociSignedFetch({
-    account: ctx.account,
-    privateKeyPem: ctx.privateKeyPem,
-    method: "GET",
-    path: "/20160918/vcns",
-    query,
-  });
-  const items = await response.json();
-  return {
-    items: Array.isArray(items) ? items : [],
-    nextPage: response.headers.get("opc-next-page"),
-  };
+  const items = await fetchAllOciPages(ctx, "/20160918/vcns", query);
+  return { items, nextPage: null };
 }
 
-/** 列出子網（可依 VCN 過濾）。 */
+/** 列出子網（可依 VCN 過濾，自動合併所有分頁）。 */
 export async function listSubnets(ctx, options = {}) {
   const compartmentId = options.compartmentOcid || ctx.account.compartmentOcid;
   const query = { compartmentId };
   if (options.vcnId) query.vcnId = options.vcnId;
   if (options.page) query.page = options.page;
-  const response = await ociSignedFetch({
-    account: ctx.account,
-    privateKeyPem: ctx.privateKeyPem,
-    method: "GET",
-    path: "/20160918/subnets",
-    query,
-  });
-  const items = await response.json();
-  return {
-    items: Array.isArray(items) ? items : [],
-    nextPage: response.headers.get("opc-next-page"),
-  };
+  const items = await fetchAllOciPages(ctx, "/20160918/subnets", query);
+  return { items, nextPage: null };
 }
 
 /** 刪除 VCN（仍有子網時 OCI 會拒絕，錯誤原文上拋）。 */
@@ -1140,7 +1156,7 @@ export async function deleteSubnet(ctx, subnetId) {
 export async function listIpv6s(ctx, { vnicId }) {
   const items = await request(ctx)({
     method: "GET",
-    path: "/20160918/ipv6s",
+    path: "/20160918/ipv6",
     query: { vnicId, scope: "REGION" },
   });
   return Array.isArray(items) ? items : [];
@@ -1152,7 +1168,7 @@ export async function deleteIpv6(ctx, ipv6Id) {
     account: ctx.account,
     privateKeyPem: ctx.privateKeyPem,
     method: "DELETE",
-    path: `/20160918/ipv6s/${encodeURIComponent(ipv6Id)}`,
+    path: `/20160918/ipv6/${encodeURIComponent(ipv6Id)}`,
   });
 }
 
@@ -1174,7 +1190,7 @@ export async function disableInstanceIpv6(ctx, { vnicId, emit }) {
   emit?.({ stage: "delete", message: `刪除 ${before.length} 個 IPv6 位址…` });
   for (const item of before) {
     if (item?.id) {
-      await api({ method: "DELETE", path: `/20160918/ipv6s/${encodeURIComponent(item.id)}` });
+      await api({ method: "DELETE", path: `/20160918/ipv6/${encodeURIComponent(item.id)}` });
     }
   }
   emit?.({ stage: "done", message: "等待 OCI 完成刪除…" });

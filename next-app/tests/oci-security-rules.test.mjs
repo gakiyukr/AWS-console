@@ -1,7 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generateKeyPairSync } from "node:crypto";
-import { buildSecurityRule, editSecurityRuleByIndex, securityRuleKey } from "../src/server/utils/oci-network.js";
+import {
+  buildSecurityRule,
+  editSecurityRuleByKey,
+  listSecurityLists,
+  listSubnets,
+  listVcns,
+  removeSecurityRuleByKey,
+  securityRuleKey,
+  toSecurityRuleView,
+} from "../src/server/utils/oci-network.js";
+
+const TEST_ACCOUNT = {
+  tenancyOcid: "ocid1.tenancy.oc1..example",
+  userOcid: "ocid1.user.oc1..example",
+  fingerprint: "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99",
+  region: "ap-tokyo-1",
+  compartmentOcid: "ocid1.compartment.oc1..example",
+};
+
+/** 產生測試用臨時 RSA PKCS#8 PEM 私鑰。 */
+function testPem() {
+  return generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
+}
 
 test("buildSecurityRule 組出 TCP 入站規則（埠範圍）", () => {
   const rule = buildSecurityRule(
@@ -92,39 +114,94 @@ test("securityRuleKey 對相同語意規則產生一致鍵、不同規則不同�
   // 不同 CIDR 不同鍵
   const d = buildSecurityRule({ protocol: "tcp", cidr: "10.0.0.0/8", portMin: 443, portMax: 443 }, "ingress");
   assert.notEqual(securityRuleKey(a), securityRuleKey(d));
+
+  // stateful 與 stateless 即使其餘欄位相同也必須是不同的鍵
+  const stateless = buildSecurityRule({ protocol: "tcp", cidr: "0.0.0.0/0", portMin: 443, portMax: 443, stateless: true }, "ingress");
+  assert.notEqual(securityRuleKey(a), securityRuleKey(stateless));
 });
 
-test("editSecurityRuleByIndex 替換一條規則並保留其他方向與同方向規則", async () => {
+test("toSecurityRuleView 帶出可用於定位的 ruleKey", () => {
+  const rule = buildSecurityRule({ protocol: "tcp", cidr: "0.0.0.0/0", portMin: 443, portMax: 443, stateless: true }, "ingress");
+  const view = toSecurityRuleView(rule, "ingress");
+  assert.equal(view.ruleKey, securityRuleKey(rule));
+  assert.equal(view.stateless, true);
+  assert.equal(view.direction, "ingress");
+});
+
+test("editSecurityRuleByKey／removeSecurityRuleByKey 以規則鍵定位且找不到時回 409", async () => {
   const ingress = [
     { protocol: "6", source: "10.0.0.0/8", tcpOptions: { destinationPortRange: { min: 80, max: 80 } } },
     { protocol: "17", source: "192.168.0.0/16", udpOptions: { destinationPortRange: { min: 53, max: 53 } } },
   ];
   const egress = [{ protocol: "all", destination: "0.0.0.0/0", isStateless: true }];
-  let putBody;
+  const puts = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, init) => {
     if (init.method === "GET") return new Response(JSON.stringify({ ingressSecurityRules: ingress, egressSecurityRules: egress }));
-    putBody = JSON.parse(init.body);
+    puts.push(JSON.parse(init.body));
     return new Response("{}", { status: 200 });
   };
-  const privateKeyPem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
-  const ctx = {
-    account: { region: "us-ashburn-1", tenancyOcid: "tenancy", userOcid: "user", fingerprint: "fingerprint" },
-    privateKeyPem,
-  };
+  const ctx = { account: TEST_ACCOUNT, privateKeyPem: testPem() };
+  const targetKey = securityRuleKey(ingress[0]);
   try {
-    await editSecurityRuleByIndex(ctx, "ocid1.securitylist.test", "ingress", 0, {
+    await editSecurityRuleByKey(ctx, "ocid1.securitylist.test", "ingress", targetKey, {
       protocol: "tcp", cidr: "10.1.0.0/16", portMin: 443, portMax: 443, stateless: true,
     });
-    await assert.rejects(editSecurityRuleByIndex(ctx, "ocid1.securitylist.test", "ingress", 2, {}), /索引/);
-    await assert.rejects(editSecurityRuleByIndex(ctx, "ocid1.securitylist.test", "invalid", 0, {}), /方向/);
+    await removeSecurityRuleByKey(ctx, "ocid1.securitylist.test", "ingress", securityRuleKey(ingress[1]));
+
+    const notFound = (statusCode) => (error) => error.statusCode === statusCode && /規則已變更/.test(error.message);
+    await assert.rejects(editSecurityRuleByKey(ctx, "ocid1.securitylist.test", "ingress", "missing-key", {}), notFound(409));
+    await assert.rejects(removeSecurityRuleByKey(ctx, "ocid1.securitylist.test", "ingress", "missing-key"), notFound(409));
+    await assert.rejects(editSecurityRuleByKey(ctx, "ocid1.securitylist.test", "invalid", targetKey, {}), /方向/);
+    await assert.rejects(removeSecurityRuleByKey(ctx, "ocid1.securitylist.test", "invalid", targetKey), /方向/);
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.deepEqual(putBody.ingressSecurityRules[0], {
+  assert.equal(puts.length, 2);
+  assert.deepEqual(puts[0].ingressSecurityRules[0], {
     protocol: "6", isStateless: true, tcpOptions: { destinationPortRange: { min: 443, max: 443 } },
     source: "10.1.0.0/16", sourceType: "CIDR_BLOCK",
   });
-  assert.deepEqual(putBody.ingressSecurityRules[1], ingress[1]);
-  assert.deepEqual(putBody.egressSecurityRules, egress);
+  assert.deepEqual(puts[0].ingressSecurityRules[1], ingress[1]);
+  assert.deepEqual(puts[0].egressSecurityRules, egress);
+  assert.deepEqual(puts[1].ingressSecurityRules, [ingress[0]]);
+});
+
+test("listSecurityLists／listVcns／listSubnets 合併所有分頁並帶 limit=1000", async () => {
+  const pages = {
+    "/20160918/securityLists": [[{ id: "sl-1" }], [{ id: "sl-2" }]],
+    "/20160918/vcns": [[{ id: "vcn-1" }], [{ id: "vcn-2" }]],
+    "/20160918/subnets": [[{ id: "subnet-1" }], [{ id: "subnet-2" }]],
+  };
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    const page = parsed.searchParams.get("page");
+    calls.push({ pathname: parsed.pathname, page, limit: parsed.searchParams.get("limit") });
+    const index = page ? 1 : 0;
+    const headers = index === 0 ? { "opc-next-page": `${parsed.pathname}-page-2` } : {};
+    return new Response(JSON.stringify(pages[parsed.pathname][index]), { status: 200, headers });
+  };
+  const ctx = { account: TEST_ACCOUNT, privateKeyPem: testPem() };
+  try {
+    const lists = await listSecurityLists(ctx);
+    const vcns = await listVcns(ctx);
+    const subnets = await listSubnets(ctx);
+
+    assert.deepEqual(lists.items.map(item => item.id), ["sl-1", "sl-2"]);
+    assert.deepEqual(vcns.items.map(item => item.id), ["vcn-1", "vcn-2"]);
+    assert.deepEqual(subnets.items.map(item => item.id), ["subnet-1", "subnet-2"]);
+    assert.equal(lists.nextPage, null);
+    assert.equal(vcns.nextPage, null);
+    assert.equal(subnets.nextPage, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(calls.length, 6);
+  assert.equal(calls.every(call => call.limit === "1000"), true);
+  // 第二頁必須沿用 opc-next-page 提供的游標
+  assert.equal(calls[1].page, "/20160918/securityLists-page-2");
+  assert.equal(calls[3].page, "/20160918/vcns-page-2");
+  assert.equal(calls[5].page, "/20160918/subnets-page-2");
 });

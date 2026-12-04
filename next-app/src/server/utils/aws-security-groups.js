@@ -68,11 +68,30 @@ async function paginated(ec2, region, action, baseParams, resultKey) {
   return result;
 }
 
+// DescribeSecurityGroupRules 僅支援 group-id／security-group-rule-id／tag 篩選，傳 vpc-id 會 400；
+// 因此規則改以群組 ID 分批查詢（AWS 單一查詢最多 100 個值），無群組時退回全量查詢。
+const RULE_GROUP_FILTER_BATCH = 100;
+
+function groupIdFilterParams(groupIds) {
+  return {
+    "Filter.1.Name": "group-id",
+    ...Object.fromEntries(groupIds.map((groupId, index) => [`Filter.1.Value.${index + 1}`, groupId])),
+  };
+}
+
+async function listSecurityGroupRules(ec2, region, groupIds) {
+  if (groupIds.length === 0) return paginated(ec2, region, "DescribeSecurityGroupRules", {}, "rules");
+  const rules = [];
+  for (let start = 0; start < groupIds.length; start += RULE_GROUP_FILTER_BATCH) {
+    const batch = groupIds.slice(start, start + RULE_GROUP_FILTER_BATCH);
+    rules.push(...await paginated(ec2, region, "DescribeSecurityGroupRules", groupIdFilterParams(batch), "rules"));
+  }
+  return rules;
+}
+
 export async function listSecurityGroups(ec2, region, vpcId) {
-  const [groups, rules] = await Promise.all([
-    paginated(ec2, region, "DescribeSecurityGroups", vpcId ? { "Filter.1.Name": "vpc-id", "Filter.1.Value.1": vpcId } : {}, "groups"),
-    paginated(ec2, region, "DescribeSecurityGroupRules", vpcId ? { "Filter.1.Name": "vpc-id", "Filter.1.Value.1": vpcId } : {}, "rules"),
-  ]);
+  const groups = await paginated(ec2, region, "DescribeSecurityGroups", vpcId ? { "Filter.1.Name": "vpc-id", "Filter.1.Value.1": vpcId } : {}, "groups");
+  const rules = await listSecurityGroupRules(ec2, region, groups.map((group) => group.groupId));
   const groupById = new Map(groups.map((group) => [group.groupId, group]));
   for (const rule of rules) {
     const group = groupById.get(rule._groupId);

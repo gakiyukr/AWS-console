@@ -64,6 +64,40 @@ export function buildCallbackRedirectUri(origin) {
   return new URL("/api/auth/callback", origin).href;
 }
 
+function unsafeEndpointError(label) {
+  const error = new OidcError("insecure_endpoint", 400);
+  error.message = `${label} 必須使用 https://（僅 localhost 等本機回環位址允許 http://）。`;
+  return error;
+}
+
+/**
+ * 驗證授權伺服器端點 URL 的 scheme，回傳解析後的 URL。
+ * discovery 文件與 D1 設定皆屬外部輸入，若被注入 `javascript:`、`data:`
+ * 等 scheme，前端 `window.location.href = redirectUrl` 會直接執行；
+ * 因此只接受 https，僅本機回環位址（測試用 IdP）允許 http。
+ * 失敗拋出 OidcError（400），由 probeOidcSetup 轉成可讀錯誤。
+ * @param {string} url
+ * @param {string} label 錯誤訊息中顯示的端點名稱
+ * @returns {URL}
+ */
+export function assertSafeEndpointUrl(url, label) {
+  let parsed;
+  try {
+    parsed = new URL(String(url));
+  } catch {
+    throw unsafeEndpointError(label);
+  }
+  if (parsed.protocol === "https:") {
+    return parsed;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (parsed.protocol === "http:" && isLoopback) {
+    return parsed;
+  }
+  throw unsafeEndpointError(label);
+}
+
 /** OOBE 表單輸入的正規化與驗證；回傳 { config, email } 或 { error }。 */
 export function normalizeSetupInput(input) {
   const email = String(input?.email || "").trim().toLowerCase();
@@ -269,6 +303,10 @@ async function resolveAuthorizationServer(config, fetchImpl) {
       await oauth.discoveryRequest(config.issuerUrl, { [oauth.customFetch]: fetchImpl }),
     );
   }
+  // 端點無論來自明確設定或 discovery 都必須驗 scheme；快取內容因此保證安全
+  assertSafeEndpointUrl(as.authorization_endpoint, "授權端點 (authorization_endpoint)");
+  assertSafeEndpointUrl(as.token_endpoint, "Token 端點 (token_endpoint)");
+  assertSafeEndpointUrl(as.jwks_uri, "JWKS 端點 (jwks_uri)");
   discoveryCache.key = cacheKey;
   discoveryCache.as = as;
   discoveryCache.fetchedAt = now;
@@ -334,6 +372,8 @@ export async function startLogin(env, redirectUri, setupInput = null) {
     }
   }
   const as = await resolveAuthorizationServer(config, fetch);
+  // 導向 URL 會直接交給前端設定 location；即使快取命中仍再驗一次
+  assertSafeEndpointUrl(as.authorization_endpoint, "授權端點 (authorization_endpoint)");
 
   let setupId = null;
   if (pendingEmail) {
@@ -394,6 +434,16 @@ export async function startLogin(env, redirectUri, setupInput = null) {
 /** 清除 state cookie 的 Set-Cookie 標頭。 */
 export function buildClearedStateCookie() {
   return `${STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`;
+}
+
+/**
+ * ID token 的 email_verified 是否可接受。
+ * 只有明確為 false 才拒絕；claim 缺席時放行，避免鎖死未提供該 claim
+ * 的 IdP（取捨：本波優先相容既有部署，未驗證信箱的殘留風險由允許清單吸收）。
+ * @param {{ email_verified?: unknown } | null | undefined} claims
+ */
+export function isEmailVerifiedClaimAcceptable(claims) {
+  return claims?.email_verified !== false;
 }
 
 /**
@@ -506,6 +556,9 @@ export async function completeLogin(env, redirectUri, query, stateValue) {
   }
 
   const claims = oauth.getValidatedIdTokenClaims(tokens);
+  if (!isEmailVerifiedClaimAcceptable(claims)) {
+    throw new OidcError("email_not_verified", 403);
+  }
   const email = String(claims?.email || "").toLowerCase();
   const allowedEmails = pendingSetup ? [pendingSetup.allowedEmail.toLowerCase()] : config.allowedEmails;
   if (!email || !allowedEmails.includes(email)) {

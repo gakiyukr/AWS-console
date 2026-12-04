@@ -408,11 +408,14 @@ export async function getOciInstancesCacheTime(db, accountId) {
 /**
  * 以本次同步結果整批替換帳號的機器快取（原子批次）。
  * OCI 側已刪除的機器不會留下殘影。
+ * 指定 options.region 時只替換該區域（多區域帳號逐區刷新），未指定時整帳號替換。
  * @param {D1Database} db
  * @param {number} accountId
  * @param {Array<Record<string, unknown>>} instances
+ * @param {{ region?: string }} [options]
  */
-export async function replaceCachedOciInstances(db, accountId, instances) {
+export async function replaceCachedOciInstances(db, accountId, instances, options = {}) {
+  const region = options.region ? String(options.region) : "";
   const seen = new Set();
   const rows = [];
   for (const item of instances) {
@@ -422,7 +425,9 @@ export async function replaceCachedOciInstances(db, accountId, instances) {
     rows.push(item);
   }
   const statements = [
-    db.prepare("DELETE FROM oci_instance_cache WHERE oci_account_id = ?1").bind(accountId),
+    region
+      ? db.prepare("DELETE FROM oci_instance_cache WHERE oci_account_id = ?1 AND region = ?2").bind(accountId, region)
+      : db.prepare("DELETE FROM oci_instance_cache WHERE oci_account_id = ?1").bind(accountId),
     ...rows.map(item =>
       db.prepare(`INSERT INTO oci_instance_cache
         (oci_account_id, region, instance_id, display_name, lifecycle_state, shape,
@@ -430,7 +435,7 @@ export async function replaceCachedOciInstances(db, accountId, instances) {
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))`)
         .bind(
           accountId,
-          String(item.region || ""),
+          String(item.region || region || ""),
           String(item.id),
           String(item.displayName || ""),
           String(item.lifecycleState || ""),

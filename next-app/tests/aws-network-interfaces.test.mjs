@@ -46,3 +46,17 @@ test("group replacement rejects a group from another VPC before mutation", async
     assert.deepEqual(actions, ["DescribeNetworkInterfaces", "DescribeSecurityGroups"]);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test("group replacement rejects AWS-managed interface types before mutation", async () => {
+  const originalFetch = globalThis.fetch;
+  const actions = [];
+  globalThis.fetch = async (_url, init) => {
+    const params = new URLSearchParams(init.body);
+    actions.push(params.get("Action"));
+    return new Response(`<DescribeNetworkInterfacesResponse><networkInterfaceSet><item><networkInterfaceId>eni-a1</networkInterfaceId><vpcId>vpc-123</vpcId><requesterManaged>false</requesterManaged><interfaceType>nat_gateway</interfaceType></item></networkInterfaceSet></DescribeNetworkInterfacesResponse>`);
+  };
+  try {
+    await assert.rejects(replaceNetworkInterfaceGroups(aws, "us-east-1", "eni-a1", ["sg-b2"]), NetworkInterfaceInputError);
+    assert.deepEqual(actions, ["DescribeNetworkInterfaces"]);
+  } finally { globalThis.fetch = originalFetch; }
+});

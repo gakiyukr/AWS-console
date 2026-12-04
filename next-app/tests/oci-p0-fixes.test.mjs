@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { instanceAction } from "../src/server/utils/oci-compute.js";
 import {
+  disableInstanceIpv6,
   enableInstanceIpv6,
   openSecurityList,
   pickSubnetIpv6Cidr,
@@ -170,6 +171,44 @@ test("rotateInstanceIpv6 使用官方單數 /20160918/ipv6 路徑與 ipAddress �
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("disableInstanceIpv6 走官方單數 /20160918/ipv6 的列表與刪除路徑", async () => {
+  const pem = await generateTestPem();
+  const calls = [];
+  let deleted = false;
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(String(url));
+    calls.push(`${init.method} ${parsed.pathname}`);
+    if (init.method === "GET" && parsed.pathname === "/20160918/ipv6") {
+      return new Response(JSON.stringify(deleted
+        ? []
+        : [{ id: "ocid1.ipv6.oc1.ap-tokyo-1.old", ipAddress: "2603:c023:8000:100::10" }]), { status: 200 });
+    }
+    if (init.method === "DELETE" && parsed.pathname === "/20160918/ipv6/ocid1.ipv6.oc1.ap-tokyo-1.old") {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected: ${init.method} ${parsed.pathname}`);
+  };
+
+  try {
+    const result = await disableInstanceIpv6(
+      { account: TEST_ACCOUNT, privateKeyPem: pem },
+      { vnicId: "ocid1.vnic.test" },
+    );
+    assert.equal(result.removed, 1);
+    assert.deepEqual(result.addresses, ["2603:c023:8000:100::10"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(calls, [
+    "GET /20160918/ipv6",
+    "DELETE /20160918/ipv6/ocid1.ipv6.oc1.ap-tokyo-1.old",
+    "GET /20160918/ipv6",
+  ]);
 });
 
 test("enableInstanceIpv6 使用官方 AddIpv6VcnCidr / AddIpv6SubnetCidr 且正確合併安全清單警告", async () => {

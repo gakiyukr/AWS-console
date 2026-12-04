@@ -26,6 +26,7 @@ interface OciAccountOption {
 }
 
 interface RuleView {
+  ruleKey: string
   protocol: string
   source: string
   destination: string
@@ -127,7 +128,7 @@ export default function NetworkPage() {
   const [ruleFormListId, setRuleFormListId] = useState<string | null>(null);
   const [ruleForm, setRuleForm] = useState(EMPTY_RULE_FORM);
   const [savingRule, setSavingRule] = useState(false);
-  const [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(null);
+  const [editingRuleKey, setEditingRuleKey] = useState<string | null>(null);
   const [renameListId, setRenameListId] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
   const [savingListName, setSavingListName] = useState(false);
@@ -146,7 +147,7 @@ export default function NetworkPage() {
   const [deletingList, setDeletingList] = useState(false);
 
   // 刪除規則確認
-  const [ruleToDelete, setRuleToDelete] = useState<{ list: SecurityListRow, direction: "ingress" | "egress", index: number } | null>(null);
+  const [ruleToDelete, setRuleToDelete] = useState<{ list: SecurityListRow, direction: "ingress" | "egress", ruleKey: string } | null>(null);
   const [deletingRule, setDeletingRule] = useState(false);
 
   // 刪除 VCN 確認
@@ -352,10 +353,10 @@ export default function NetworkPage() {
     }
   }
 
-  function beginEditRule(list: SecurityListRow, direction: "ingress" | "egress", index: number, rule: RuleView) {
+  function beginEditRule(list: SecurityListRow, direction: "ingress" | "egress", rule: RuleView) {
     setRuleTab(direction);
     setRuleFormListId(list.id);
-    setEditingRuleIndex(index);
+    setEditingRuleKey(rule.ruleKey);
     setRuleForm({
       protocol: !["6", "17", "1", "58", "all"].includes(rule.protocol) ? "custom" : rule.protocol,
       protocolNumber: !["6", "17", "1", "58", "all"].includes(rule.protocol) ? rule.protocol : "",
@@ -406,7 +407,7 @@ export default function NetworkPage() {
         targetType: ruleForm.targetType,
         stateless: ruleForm.stateless,
       };
-      if (editingRuleIndex !== null) body.index = editingRuleIndex;
+      if (editingRuleKey !== null) body.ruleKey = editingRuleKey;
       if (protocol === "6" || protocol === "17") {
         if (ruleForm.portMin) body.portMin = Number(ruleForm.portMin);
         if (ruleForm.portMax) body.portMax = Number(ruleForm.portMax);
@@ -420,17 +421,17 @@ export default function NetworkPage() {
         if (ruleForm.icmpCode) body.icmpCode = Number(ruleForm.icmpCode);
       }
       const response = await fetch(`/api/network/security-lists/${encodeURIComponent(ruleFormListId)}/rules`, {
-        method: editingRuleIndex === null ? "POST" : "PATCH",
+        method: editingRuleKey === null ? "POST" : "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
       if (!response.ok) throw new Error(await readError(response));
-      if (editingRuleIndex === null) {
+      if (editingRuleKey === null) {
         const payload = await readJson<{ added: boolean }>(response);
         toast(payload.added ? "規則已新增" : "相同規則已存在，未重複新增");
       } else toast("規則已更新");
       setRuleFormListId(null);
-      setEditingRuleIndex(null);
+      setEditingRuleKey(null);
       setRuleForm(EMPTY_RULE_FORM);
       await loadNetwork(accountId, regionFilter);
     } catch (error) {
@@ -451,7 +452,7 @@ export default function NetworkPage() {
           accountId,
           region: regionFilter || undefined,
           direction: ruleToDelete.direction,
-          index: ruleToDelete.index,
+          ruleKey: ruleToDelete.ruleKey,
         }),
       });
       if (!response.ok) throw new Error(await readError(response));
@@ -609,11 +610,11 @@ export default function NetworkPage() {
                               onPress={() => {
                                 if (ruleFormListId === list.id) {
                                   setRuleFormListId(null);
-                                  setEditingRuleIndex(null);
+                                  setEditingRuleKey(null);
                                   return;
                                 }
                                 setRuleForm(EMPTY_RULE_FORM);
-                                setEditingRuleIndex(null);
+                                setEditingRuleKey(null);
                                 setRuleFormListId(list.id);
                               }}
                             >
@@ -722,11 +723,11 @@ export default function NetworkPage() {
                               />
                             </div>
                             <div className="flex justify-end gap-2">
-                              <Button size="sm" variant="secondary" onPress={() => { setRuleFormListId(null); setEditingRuleIndex(null); }}>
+                              <Button size="sm" variant="secondary" onPress={() => { setRuleFormListId(null); setEditingRuleKey(null); }}>
                                 取消
                               </Button>
                               <Button size="sm" variant="primary" isDisabled={savingRule} onPress={() => void submitAddRule()}>
-                                {savingRule ? "儲存中…" : editingRuleIndex === null ? "新增規則" : "儲存變更"}
+                                {savingRule ? "儲存中…" : editingRuleKey === null ? "新增規則" : "儲存變更"}
                               </Button>
                             </div>
                           </div>
@@ -745,8 +746,8 @@ export default function NetworkPage() {
                                 <Table.Column>操作</Table.Column>
                               </Table.Header>
                               <Table.Body>
-                                {rules.map((rule, index) => (
-                                  <Table.Row key={`${list.id}-${ruleTab}-${index}`}>
+                                {rules.map(rule => (
+                                  <Table.Row key={`${list.id}-${ruleTab}-${rule.ruleKey}`}>
                                     <Table.Cell>{protocolLabel(rule.protocol)}</Table.Cell>
                                     <Table.Cell>
                                       <span className="font-mono text-xs">{ruleTarget(rule)}</span>
@@ -761,14 +762,14 @@ export default function NetworkPage() {
                                     </Table.Cell>
                                     <Table.Cell className="text-xs">{rule.stateless ? "是" : "否"}</Table.Cell>
                                     <Table.Cell>
-                                      <Button size="sm" variant="ghost" aria-label="編輯規則" onPress={() => beginEditRule(list, ruleTab, index, rule)}>
+                                      <Button size="sm" variant="ghost" aria-label="編輯規則" onPress={() => beginEditRule(list, ruleTab, rule)}>
                                         <Pencil aria-hidden size={14} />
                                       </Button>
                                       <Button
                                         size="sm"
                                         variant="ghost"
                                         aria-label="刪除規則"
-                                        onPress={() => setRuleToDelete({ list, direction: ruleTab, index })}
+                                        onPress={() => setRuleToDelete({ list, direction: ruleTab, ruleKey: rule.ruleKey })}
                                       >
                                         <Trash2 aria-hidden size={14} className="text-danger" />
                                       </Button>
@@ -996,13 +997,17 @@ export default function NetworkPage() {
         danger
         onConfirm={() => void submitDeleteRule()}
       >
-        {ruleToDelete ? (
-          <p className="text-sm">
-            確定刪除「{ruleToDelete.list.name}」的
-            {ruleToDelete.direction === "ingress" ? "入站" : "出站"}規則
-            （{protocolLabel(currentRules(ruleToDelete.list)[ruleToDelete.index]?.protocol || "")} / {ruleTarget(currentRules(ruleToDelete.list)[ruleToDelete.index] || {} as RuleView)}）？
-          </p>
-        ) : null}
+        {ruleToDelete ? (() => {
+          const pendingRules = ruleToDelete.direction === "ingress" ? ruleToDelete.list.ingress : ruleToDelete.list.egress;
+          const rule = pendingRules.find(item => item.ruleKey === ruleToDelete.ruleKey);
+          return (
+            <p className="text-sm">
+              確定刪除「{ruleToDelete.list.name}」的
+              {ruleToDelete.direction === "ingress" ? "入站" : "出站"}規則
+              （{protocolLabel(rule?.protocol || "")} / {ruleTarget(rule || {} as RuleView)}）？
+            </p>
+          );
+        })() : null}
       </ConfirmDialog>
 
       {/* 刪除 VCN */}

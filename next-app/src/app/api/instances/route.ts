@@ -3,12 +3,13 @@
 // ?refresh=1 才即時呼叫 ListInstances（多區域並行）並整批回寫快取。
 // 回應附 cachedAt（快取同步時間）與 cached 旗標，供前端顯示。
 // region 參數：指定時只查該區域；未指定時查帳號所有已訂閱 READY 區域。
-// 即時查詢時的單台 IP 補齊：每台 2 個子請求（ListVnicAttachments + GetVnic），
-// 受 Workers 單請求 50 個子請求上限約束，故限制單次同步的機器數。
+// 即刻查詢時的單台 IP 補齊：每台 2 個子請求（ListVnicAttachments + GetVnic）。
+// 逐頁跟隨 opc-next-page（每區上限頁數），逐區替換快取：某區失敗或超過上限時
+// 保留該區舊快取，不讓一次不完整的同步清空其他區域或歷史資料。
 import { errorResponse, jsonResponse } from "@/server/utils/http.js";
 import { validateInput } from "@/server/utils/validate.js";
 import { resolveOciAccount, toOciAccountHttpError } from "@/server/utils/oci-account.js";
-import { listInstances } from "@/server/utils/oci-compute.js";
+import { listAllInstances } from "@/server/utils/oci-compute.js";
 import { getPrimaryVnic } from "@/server/utils/oci-network.js";
 import { getAllInstanceAliases } from "@/server/utils/instance-aliases.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
@@ -22,7 +23,9 @@ import { readyOciRegions } from "@/server/utils/oci-regions.js";
 import { getEnv } from "@/server/env";
 import { requireApiSession } from "@/server/api-guard";
 
-const MAX_SYNC_INSTANCES = 20;
+// 單一區域的同步上限：每區最多 10 頁、200 台；超過視為截斷，保留該區舊快取。
+const MAX_PAGES_PER_REGION = 10;
+const MAX_SYNC_INSTANCES_PER_REGION = 200;
 
 type CachedRow = {
   id: string
@@ -141,45 +144,58 @@ async function syncInstances({
 
   const settled = await Promise.allSettled(regions.map(async (region) => {
     const ctx = { account: { ...defaultOciAccount, region }, privateKeyPem };
-    const result = await listInstances(ctx, { page: null });
-    return { region, ctx, items: result.items as Array<Record<string, unknown>> };
+    const result = await listAllInstances(ctx, { maxPages: MAX_PAGES_PER_REGION });
+    return { region, ctx, ...result };
   }));
 
   const warnings: string[] = [];
-  const merged: Array<{ instance: Record<string, unknown>, region: string, ctx: { account: { compartmentOcid: string, id: number }, privateKeyPem: string } }> = [];
   let firstError: unknown = null;
+  const succeeded: Array<{
+    region: string
+    ctx: { account: { id: number, region: string, compartmentOcid: string }, privateKeyPem: string }
+    items: Array<Record<string, unknown>>
+  }> = [];
   settled.forEach((outcome, index) => {
-    if (outcome.status === "fulfilled") {
-      for (const instance of outcome.value.items) {
-        merged.push({ instance, region: outcome.value.region, ctx: outcome.value.ctx as never });
-      }
-    } else {
+    const region = regions[index];
+    if (outcome.status === "rejected") {
       firstError ??= outcome.reason;
-      warnings.push(`區域 ${regions[index]} 清單取得失敗：${ociFailureMessage(outcome.reason)}`);
+      warnings.push(`區域 ${region} 清單取得失敗，保留該區舊快取：${ociFailureMessage(outcome.reason)}`);
+      return;
     }
+    const { ctx, items, truncated } = outcome.value;
+    if (truncated || items.length > MAX_SYNC_INSTANCES_PER_REGION) {
+      warnings.push(`區域 ${region} 的執行個體超過同步上限（${MAX_PAGES_PER_REGION} 頁／${MAX_SYNC_INSTANCES_PER_REGION} 台），本次保留該區舊快取。`);
+      return;
+    }
+    succeeded.push({ region, ctx, items: items as Array<Record<string, unknown>> });
   });
 
   // 全部區域都失敗時，把第一個錯誤往上拋（讓前端看到明確原因）
-  if (merged.length === 0 && firstError) {
+  if (succeeded.length === 0 && firstError) {
     throw firstError;
   }
 
-  merged.sort((a, b) => String(b.instance?.timeCreated || "").localeCompare(String(a.instance?.timeCreated || "")));
-  const limited = merged.slice(0, MAX_SYNC_INSTANCES);
-  if (merged.length > MAX_SYNC_INSTANCES) {
-    warnings.push(`本次僅同步前 ${MAX_SYNC_INSTANCES} 台；請選擇單一區域以取得完整清單。`);
+  // 逐區替換：只清該區並寫回該區，其他區域與被跳過的區域維持原快取。
+  for (const { region, ctx, items } of succeeded) {
+    const enriched = await Promise.all(items.map(instance =>
+      enrichInstance(instance, region, ctx, defaultOciAccount.compartmentOcid)));
+    await replaceCachedOciInstances(database, accountId, enriched, { region });
   }
 
-  const enriched = await Promise.all(limited.map(async ({ instance, region, ctx }) =>
-    enrichInstance(instance, region, ctx, defaultOciAccount.compartmentOcid)));
-
-  await replaceCachedOciInstances(database, accountId, enriched);
+  // 回應以快取為準：成功區域剛寫入，失敗／截斷區域保留舊資料。
+  const rows = await listCachedOciInstances(database, accountId, { region: regionParam || undefined }) as CachedRow[];
   const cachedAt = await getOciInstancesCacheTime(database, accountId);
 
-  console.log("[oci instances] synced", { accountId, regions: regions.length, count: enriched.length, triggeredBy });
+  console.log("[oci instances] synced", {
+    accountId,
+    regions: regions.length,
+    replacedRegions: succeeded.length,
+    count: rows.length,
+    triggeredBy,
+  });
 
   return jsonResponse({
-    instances: attachAliases(enriched as CachedRow[], aliasMap),
+    instances: attachAliases(rows, aliasMap),
     nextPage: null,
     region: regions.length === 1 ? regions[0] : regions.join(","),
     cached: false,

@@ -204,6 +204,9 @@ export async function clearCaptchaProvider(db, provider) {
  */
 export async function verifyCapToken(env, token) {
   const config = await getCaptchaProvider(env, "cap");
+  if (config.enabled !== true) {
+    return { success: false, error: `${config.name} 人機驗證渠道已停用` };
+  }
   if (!config.configured) {
     return { success: false, error: "Cap 人機驗證尚未完整配置" };
   }
@@ -252,6 +255,9 @@ export async function verifyCapToken(env, token) {
  */
 export async function verifyTurnstileToken(env, token) {
   const config = await getCaptchaProvider(env, "turnstile");
+  if (config.enabled !== true) {
+    return { success: false, error: `${config.name} 人機驗證渠道已停用` };
+  }
   if (!config.configured) {
     return { success: false, error: "Cloudflare Turnstile 人機驗證尚未配置" };
   }
@@ -289,6 +295,9 @@ export async function verifyTurnstileToken(env, token) {
  */
 export async function verifyHcaptchaToken(env, token) {
   const config = await getCaptchaProvider(env, "hcaptcha");
+  if (config.enabled !== true) {
+    return { success: false, error: `${config.name} 人機驗證渠道已停用` };
+  }
   if (!config.configured) {
     return { success: false, error: "hCaptcha 人機驗證尚未配置" };
   }

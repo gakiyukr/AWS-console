@@ -12,6 +12,7 @@ import {
   validateRuleInput,
   SecurityGroupInputError,
 } from "../src/server/utils/aws-security-groups.js";
+import { KNOWN_PROTOCOLS, normalizeProtocol } from "../src/lib/security-group-protocol.js";
 
 const aws = { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" };
 
@@ -73,7 +74,74 @@ test("security groups and rules paginate and retain the group association", asyn
     assert.equal(requests[0].get("Filter.1.Value.1"), "vpc-123");
     assert.equal(requests[0].get("MaxResults"), "1000");
     assert.equal(requests.find((params) => params.get("Action") === "DescribeSecurityGroups" && params.has("NextToken"))?.get("NextToken"), "groups-next");
+    const ruleRequests = requests.filter((params) => params.get("Action") === "DescribeSecurityGroupRules");
+    assert.equal(ruleRequests.length, 2);
+    for (const params of ruleRequests) {
+      assert.equal(params.get("Filter.1.Name"), "group-id");
+      assert.equal(params.get("Filter.1.Value.1"), "sg-a1");
+      assert.equal(params.get("Filter.1.Value.2"), "sg-b2");
+      assert.equal(params.get("Filter.2.Name"), null);
+    }
+    assert.equal(ruleRequests[1].get("NextToken"), "rules-next");
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test("security group rule query batches group-id filters in hundreds", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const groupIdAt = (index) => `sg-${index.toString(16).padStart(4, "0")}`;
+  const groupItems = Array.from({ length: 150 }, (_, index) => `<item><groupId>${groupIdAt(index)}</groupId><groupName>group-${index}</groupName><vpcId>vpc-123</vpcId></item>`).join("");
+  globalThis.fetch = async (_url, init) => {
+    const params = new URLSearchParams(init.body);
+    requests.push(params);
+    if (params.get("Action") === "DescribeSecurityGroups") {
+      return new Response(`<DescribeSecurityGroupsResponse><securityGroupInfo>${groupItems}</securityGroupInfo></DescribeSecurityGroupsResponse>`);
+    }
+    return new Response("<DescribeSecurityGroupRulesResponse><securityGroupRuleSet></securityGroupRuleSet></DescribeSecurityGroupRulesResponse>");
+  };
+  try {
+    const groups = await listSecurityGroups(aws, "us-east-1", "vpc-123");
+    assert.equal(groups.length, 150);
+    assert.equal(requests.length, 3);
+    const [firstBatch, secondBatch] = requests.slice(1);
+    assert.equal(firstBatch.get("Filter.1.Name"), "group-id");
+    assert.equal(firstBatch.get("Filter.1.Value.100"), groupIdAt(99));
+    assert.equal(firstBatch.get("Filter.1.Value.101"), null);
+    assert.equal(secondBatch.get("Filter.1.Value.1"), groupIdAt(100));
+    assert.equal(secondBatch.get("Filter.1.Value.50"), groupIdAt(149));
+    assert.equal(secondBatch.get("Filter.1.Value.51"), null);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("security group rule query omits filters when there are no groups", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (_url, init) => {
+    const params = new URLSearchParams(init.body);
+    requests.push(params);
+    return new Response(params.get("Action") === "DescribeSecurityGroups"
+      ? "<DescribeSecurityGroupsResponse><securityGroupInfo></securityGroupInfo></DescribeSecurityGroupsResponse>"
+      : "<DescribeSecurityGroupRulesResponse><securityGroupRuleSet></securityGroupRuleSet></DescribeSecurityGroupRulesResponse>");
+  };
+  try {
+    assert.deepEqual(await listSecurityGroups(aws, "us-east-1", "vpc-123"), []);
+    const ruleRequest = requests.find((params) => params.get("Action") === "DescribeSecurityGroupRules");
+    assert.equal(ruleRequest.has("Filter.1.Name"), false);
+    assert.equal(ruleRequest.has("Filter.1.Value.1"), false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("security group protocol normalization maps IANA numbers to named protocols", () => {
+  assert.equal(normalizeProtocol("6"), "tcp");
+  assert.equal(normalizeProtocol("17"), "udp");
+  assert.equal(normalizeProtocol("1"), "icmp");
+  assert.equal(normalizeProtocol("58"), "icmpv6");
+  assert.equal(normalizeProtocol("-1"), "-1");
+  assert.equal(normalizeProtocol("all"), "-1");
+  assert.equal(normalizeProtocol("TCP"), "tcp");
+  assert.equal(normalizeProtocol("50"), "50");
+  assert.equal(normalizeProtocol(""), "");
+  assert.deepEqual(KNOWN_PROTOCOLS, ["-1", "tcp", "udp", "icmp", "icmpv6"]);
 });
 
 test("security group rule requests use EC2 Query flat dotted fields", () => {

@@ -1,10 +1,13 @@
 // POST /api/network/security-lists/[id]/rules：新增單條入站/出站規則。
-// DELETE /api/network/security-lists/[id]/rules：依索引刪除規則。
-// body: { accountId?, region?, direction, protocol, cidr, targetType?, portMin?, portMax?, icmpType?, icmpCode?, stateless? }
+// PATCH /api/network/security-lists/[id]/rules：依規則鍵替換規則。
+// DELETE /api/network/security-lists/[id]/rules：依規則鍵刪除規則。
+// body: { accountId?, region?, direction, ruleKey?, protocol?, cidr?, targetType?, portMin?, portMax?, icmpType?, icmpCode?, stateless? }
+// PATCH/DELETE 必須帶 direction（ingress|egress）與 ruleKey；後端以 securityRuleKey 重新定位，
+// 規則已被他人改動時回 409，避免以漂移的陣列索引誤改/誤刪。
 import { errorResponse, jsonResponse, readJsonBody, toHttpError } from "@/server/utils/http.js";
 import { validateInput } from "@/server/utils/validate.js";
 import { resolveOciAccount } from "@/server/utils/oci-account.js";
-import { addSecurityRule, editSecurityRuleByIndex, removeSecurityRuleByIndex } from "@/server/utils/oci-network.js";
+import { addSecurityRule, editSecurityRuleByKey, removeSecurityRuleByKey } from "@/server/utils/oci-network.js";
 import { ociFailureMessage } from "@/server/utils/oci-error.js";
 import { appendOperationLog } from "@/server/utils/db.js";
 import { getEnv } from "@/server/env";
@@ -33,7 +36,10 @@ export async function POST(
     ? String(body.accountId)
     : "";
   const region = typeof body.region === "string" ? body.region.trim() : "";
-  const direction = body.direction === "egress" ? "egress" : "ingress";
+  if (body.direction !== "ingress" && body.direction !== "egress") {
+    return errorResponse(400, "規則方向無效");
+  }
+  const direction = body.direction;
   if (!body.protocol || !body.cidr) {
     return errorResponse(400, "請提供 protocol 與 cidr");
   }
@@ -92,19 +98,19 @@ export async function PATCH(
   const body = /** @type {Record<string, unknown>} */ (await readJsonBody(request)) ?? {};
   if (body.direction !== "ingress" && body.direction !== "egress") return errorResponse(400, "規則方向無效");
   const direction = body.direction;
-  const index = Number(body.index);
-  if (!Number.isInteger(index) || index < 0) return errorResponse(400, "規則索引無效");
+  const ruleKey = typeof body.ruleKey === "string" ? body.ruleKey : "";
+  if (!ruleKey) return errorResponse(400, "請提供 ruleKey");
   if (typeof body.protocol !== "string" || typeof body.cidr !== "string" || !body.protocol || !body.cidr) return errorResponse(400, "請提供 protocol 與 cidr");
   const accountId = typeof body.accountId === "string" || typeof body.accountId === "number" ? String(body.accountId) : "";
   const region = typeof body.region === "string" ? body.region.trim() : "";
   try {
     const { ociAccount, privateKeyPem } = await resolveOciAccount(env, accountId || undefined, { region: region || undefined });
-    await editSecurityRuleByIndex({ account: ociAccount, privateKeyPem }, id, direction, index, {
+    await editSecurityRuleByKey({ account: ociAccount, privateKeyPem }, id, direction, ruleKey, {
       protocol: body.protocol, cidr: body.cidr, targetType: body.targetType, portMin: body.portMin, portMax: body.portMax,
       icmpType: body.icmpType, icmpCode: body.icmpCode, stateless: body.stateless,
     });
     try {
-      await appendOperationLog(env.DB, { action: "security-rule-edit", ociAccountId: Number(ociAccount.id), instanceId: id, region: ociAccount.region, status: "success", detail: { direction, index, protocol: body.protocol, cidr: body.cidr } });
+      await appendOperationLog(env.DB, { action: "security-rule-edit", ociAccountId: Number(ociAccount.id), instanceId: id, region: ociAccount.region, status: "success", detail: { direction, ruleKey, protocol: body.protocol, cidr: body.cidr } });
     } catch {
       // 稽核日誌失敗不影響操作結果
     }
@@ -132,10 +138,13 @@ export async function DELETE(
     ? String(body.accountId)
     : "";
   const region = typeof body.region === "string" ? body.region.trim() : "";
-  const direction = body.direction === "egress" ? "egress" : "ingress";
-  const index = Number(body.index);
-  if (!Number.isInteger(index) || index < 0) {
-    return errorResponse(400, "規則索引無效");
+  if (body.direction !== "ingress" && body.direction !== "egress") {
+    return errorResponse(400, "規則方向無效");
+  }
+  const direction = body.direction;
+  const ruleKey = typeof body.ruleKey === "string" ? body.ruleKey : "";
+  if (!ruleKey) {
+    return errorResponse(400, "請提供 ruleKey");
   }
 
   try {
@@ -144,7 +153,7 @@ export async function DELETE(
       accountId || undefined,
       { region: region || undefined },
     );
-    await removeSecurityRuleByIndex({ account: ociAccount, privateKeyPem }, id, direction, index);
+    await removeSecurityRuleByKey({ account: ociAccount, privateKeyPem }, id, direction, ruleKey);
     try {
       await appendOperationLog(env.DB, {
         action: "security-rule-remove",
@@ -152,7 +161,7 @@ export async function DELETE(
         instanceId: id,
         region: ociAccount.region,
         status: "success",
-        detail: { direction, index },
+        detail: { direction, ruleKey },
       });
     } catch {
       // 稽核日誌失敗不影響操作結果

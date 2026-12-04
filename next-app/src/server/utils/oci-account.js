@@ -99,5 +99,11 @@ export function toOciAccountHttpError(error) {
   if (error instanceof OciAccountConfigurationError) {
     return { status: error.statusCode, body: { error: error.message } };
   }
+  // OciApiError（oci-error.js）等帶 statusCode 的業務錯誤保留原狀態碼，
+  // 避免 OCI 的 404/400 被壓成 500 而誤導前端與使用者。
+  const statusCode = Number(error?.statusCode);
+  if (Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599) {
+    return { status: statusCode, body: { error: error.message || "OCI 請求失敗" } };
+  }
   return { status: 500, body: { error: error instanceof Error ? error.message : "OCI 帳號設定錯誤" } };
 }

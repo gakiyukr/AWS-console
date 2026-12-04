@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Plus, RefreshCw, Shield, Trash2 } from "lucide-react";
 import { toast } from "@heroui/react/toast";
 import { Button } from "@heroui/react/button";
@@ -10,6 +10,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { CustomSelect } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
 import { readError, readJson, toastDanger } from "@/lib/api-client";
+import { KNOWN_PROTOCOLS, normalizeProtocol } from "@/lib/security-group-protocol.js";
 
 type Direction = "ingress" | "egress";
 type TargetType = "ipv4" | "ipv6" | "prefix-list" | "security-group";
@@ -76,13 +77,18 @@ interface RuleDraft {
 
 
 function effectiveProtocol(draft: RuleDraft) {
-  if (draft.protocol === "custom") return draft.customProtocol.trim();
-  return draft.protocol;
+  if (draft.protocol === "custom") return normalizeProtocol(draft.customProtocol);
+  return normalizeProtocol(draft.protocol);
 }
 
 function protocolLabel(protocol: string) {
   const labels: Record<string, string> = {
     "-1": "全部協定",
+    all: "全部協定",
+    "1": "ICMP",
+    "6": "TCP",
+    "17": "UDP",
+    "58": "ICMPv6",
     tcp: "TCP",
     udp: "UDP",
     icmp: "ICMP",
@@ -92,12 +98,12 @@ function protocolLabel(protocol: string) {
 }
 
 function rulePortText(rule: SecurityGroupRule) {
-  const protocol = rule.protocol.toLowerCase();
-  if (protocol === "tcp" || protocol === "udp" || protocol === "6" || protocol === "17") {
+  const protocol = normalizeProtocol(rule.protocol);
+  if (protocol === "tcp" || protocol === "udp") {
     if (rule.fromPort === null || rule.toPort === null) return "全部埠";
     return rule.fromPort === rule.toPort ? String(rule.fromPort) : `${rule.fromPort}–${rule.toPort}`;
   }
-  if (protocol === "icmp" || protocol === "icmpv6" || protocol === "1" || protocol === "58") {
+  if (protocol === "icmp" || protocol === "icmpv6") {
     if (rule.fromPort === null || rule.toPort === null) return "全部類型／代碼";
     return `${rule.fromPort}/${rule.toPort}`;
   }
@@ -140,7 +146,16 @@ export default function SecurityGroupsPage() {
   const [newGroupVpcId, setNewGroupVpcId] = useState("");
   const [creatingGroup, setCreatingGroup] = useState(false);
 
+  // 快速切換帳號／Region／VPC 時，較慢的舊回應會蓋掉新選擇；以遞增序號
+  // 只讓最新一次請求寫入 state，selectionRequestId 則中止過期的切換流程。
+  const regionsRequestId = useRef(0);
+  const vpcsRequestId = useRef(0);
+  const groupsRequestId = useRef(0);
+  const interfacesRequestId = useRef(0);
+  const selectionRequestId = useRef(0);
+
   const loadRegions = useCallback(async (targetAccountId: string) => {
+    const requestId = ++regionsRequestId.current;
     if (!targetAccountId) {
       setRegions([]);
       return [];
@@ -149,11 +164,12 @@ export default function SecurityGroupsPage() {
     if (!response.ok) throw new Error(await readError(response));
     const payload = await readJson<{ regions?: string[] }>(response);
     const items = Array.isArray(payload.regions) ? payload.regions : [];
-    setRegions(items);
+    if (requestId === regionsRequestId.current) setRegions(items);
     return items;
   }, []);
 
   const loadVpcs = useCallback(async (targetAccountId: string, targetRegion: string) => {
+    const requestId = ++vpcsRequestId.current;
     if (!targetAccountId || !targetRegion) {
       setVpcs([]);
       return [];
@@ -163,13 +179,16 @@ export default function SecurityGroupsPage() {
     if (!response.ok) throw new Error(await readError(response));
     const payload = await readJson<{ vpcs?: SelectOption[] }>(response);
     const items = Array.isArray(payload.vpcs) ? payload.vpcs : [];
-    setVpcs(items);
+    if (requestId === vpcsRequestId.current) setVpcs(items);
     return items;
   }, []);
 
   const loadGroups = useCallback(async (targetAccountId: string, targetRegion: string, targetVpcId: string, isRefresh = false) => {
+    const requestId = ++groupsRequestId.current;
     if (!targetAccountId || !targetRegion) {
       setGroups([]);
+      setLoading(false);
+      setRefreshing(false);
       return;
     }
     if (isRefresh) setRefreshing(true);
@@ -180,21 +199,32 @@ export default function SecurityGroupsPage() {
       const response = await fetch(`/api/ec2/security-groups?${query.toString()}`);
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ groups?: SecurityGroup[] }>(response);
-      const items = Array.isArray(payload.groups) ? payload.groups : [];
+      const items = (Array.isArray(payload.groups) ? payload.groups : []).map(group => ({
+        ...group,
+        rules: Array.isArray(group.rules) ? group.rules : [],
+      }));
+      if (requestId !== groupsRequestId.current) return;
       setGroups(items);
       setExpandedGroupId(current => current && items.some(group => group.groupId === current) ? current : null);
     } catch (error) {
+      if (requestId !== groupsRequestId.current) return;
+      setGroups([]);
+      setExpandedGroupId(null);
       toastDanger(error instanceof Error ? error.message : "載入安全群組失敗");
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (requestId === groupsRequestId.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   const loadInterfaces = useCallback(async (targetAccountId: string, targetRegion: string, targetVpcId: string) => {
+    const requestId = ++interfacesRequestId.current;
     if (!targetAccountId || !targetRegion || !targetVpcId) {
       setNetworkInterfaces([]);
       setInterfaceSelections({});
+      setLoadingInterfaces(false);
       return;
     }
     setLoadingInterfaces(true);
@@ -203,15 +233,20 @@ export default function SecurityGroupsPage() {
       const response = await fetch(`/api/ec2/network-interfaces?${query.toString()}`);
       if (!response.ok) throw new Error(await readError(response));
       const payload = await readJson<{ interfaces?: AwsNetworkInterface[] }>(response);
-      const items = Array.isArray(payload.interfaces) ? payload.interfaces : [];
+      const items = (Array.isArray(payload.interfaces) ? payload.interfaces : []).map(item => ({
+        ...item,
+        groups: Array.isArray(item.groups) ? item.groups : [],
+      }));
+      if (requestId !== interfacesRequestId.current) return;
       setNetworkInterfaces(items);
       setInterfaceSelections(Object.fromEntries(items.map(item => [item.networkInterfaceId, item.groups.map(group => group.id)])));
     } catch (error) {
+      if (requestId !== interfacesRequestId.current) return;
       toastDanger(error instanceof Error ? error.message : "載入網路介面失敗");
       setNetworkInterfaces([]);
       setInterfaceSelections({});
     } finally {
-      setLoadingInterfaces(false);
+      if (requestId === interfacesRequestId.current) setLoadingInterfaces(false);
     }
   }, []);
 
@@ -248,47 +283,71 @@ export default function SecurityGroupsPage() {
   }, [loadGroups, loadRegions, loadVpcs]);
 
   async function handleAccountChange(value: string) {
+    const requestId = ++selectionRequestId.current;
+    // 清除資料前先作廢進行中的群組／介面請求，避免它們在清空後才回寫舊資料。
+    groupsRequestId.current += 1;
+    interfacesRequestId.current += 1;
     setAccountId(value);
     setRegion("");
     setVpcId("");
     setGroups([]);
     setNetworkInterfaces([]);
     setInterfaceSelections({});
+    setNewGroupVpcId("");
     setRuleDraft(null);
     setInterfaceToSave(null);
     setExpandedGroupId(null);
+    // 舊請求已被作廢，不再負責收尾，這裡直接重置載入狀態。
+    setLoading(false);
+    setRefreshing(false);
+    setLoadingInterfaces(false);
     if (!value) return;
     try {
       const availableRegions = await loadRegions(value);
+      if (requestId !== selectionRequestId.current) return;
       const nextRegion = availableRegions[0] || "";
       setRegion(nextRegion);
       const availableVpcs = await loadVpcs(value, nextRegion);
+      if (requestId !== selectionRequestId.current) return;
       setNewGroupVpcId(availableVpcs[0]?.value || "");
       await loadGroups(value, nextRegion, "");
     } catch (error) {
+      if (requestId !== selectionRequestId.current) return;
       toastDanger(error instanceof Error ? error.message : "切換 AWS 帳號失敗");
     }
   }
 
   async function handleRegionChange(value: string) {
+    const requestId = ++selectionRequestId.current;
+    groupsRequestId.current += 1;
+    interfacesRequestId.current += 1;
     setRegion(value);
     setVpcId("");
     setGroups([]);
     setNetworkInterfaces([]);
     setInterfaceSelections({});
+    setNewGroupVpcId("");
     setRuleDraft(null);
     setInterfaceToSave(null);
     try {
       const availableVpcs = await loadVpcs(accountId, value);
+      if (requestId !== selectionRequestId.current) return;
       setNewGroupVpcId(availableVpcs[0]?.value || "");
       await loadGroups(accountId, value, "");
     } catch (error) {
+      if (requestId !== selectionRequestId.current) return;
       toastDanger(error instanceof Error ? error.message : "切換 AWS 區域失敗");
     }
   }
 
   async function handleVpcChange(value: string) {
+    ++selectionRequestId.current;
+    groupsRequestId.current += 1;
+    interfacesRequestId.current += 1;
     setVpcId(value);
+    setGroups([]);
+    setNetworkInterfaces([]);
+    setInterfaceSelections({});
     setExpandedGroupId(null);
     setRuleDraft(null);
     setInterfaceToSave(null);
@@ -299,16 +358,17 @@ export default function SecurityGroupsPage() {
   }
 
   function startRuleForm(group: SecurityGroup, direction: Direction, rule?: SecurityGroupRule) {
-    const protocol = rule?.protocol.toLowerCase() || "tcp";
-    const knownProtocols = ["-1", "tcp", "udp", "icmp", "icmpv6"];
+    const rawProtocol = rule?.protocol || "tcp";
+    const protocol = normalizeProtocol(rawProtocol);
+    const known = KNOWN_PROTOCOLS.includes(protocol);
     setExpandedGroupId(group.groupId);
     setRuleDraft({
       groupId: group.groupId,
       direction: rule?.direction || direction,
       ruleId: rule?.ruleId || null,
       targetType: rule?.targetType || "ipv4",
-      protocol: knownProtocols.includes(protocol) ? protocol : "custom",
-      customProtocol: knownProtocols.includes(protocol) ? "" : protocol,
+      protocol: known ? protocol : "custom",
+      customProtocol: known ? "" : rawProtocol,
       fromPort: rule?.fromPort === null || rule?.fromPort === undefined ? "" : String(rule.fromPort),
       toPort: rule?.toPort === null || rule?.toPort === undefined ? "" : String(rule.toPort),
       target: rule?.target || "0.0.0.0/0",
@@ -332,7 +392,7 @@ export default function SecurityGroupsPage() {
     if (ruleDraft.targetType === "security-group" && ruleDraft.ownerId.trim()) {
       body.ownerId = ruleDraft.ownerId.trim();
     }
-    if (["tcp", "udp", "icmp", "icmpv6", "1", "58"].includes(protocol.toLowerCase())) {
+    if (["tcp", "udp", "icmp", "icmpv6"].includes(protocol)) {
       if (ruleDraft.fromPort !== "") body.fromPort = Number(ruleDraft.fromPort);
       if (ruleDraft.toPort !== "") body.toPort = Number(ruleDraft.toPort);
     }
@@ -358,6 +418,10 @@ export default function SecurityGroupsPage() {
   async function submitCreateGroup() {
     if (!accountId || !region || !newGroupVpcId || !newGroupName.trim()) {
       toastDanger("請選擇 VPC 並填寫安全群組名稱");
+      return;
+    }
+    if (!newGroupDescription.trim()) {
+      toastDanger("請填寫安全群組描述（AWS 建立時必填）");
       return;
     }
     setCreatingGroup(true);
@@ -470,7 +534,7 @@ export default function SecurityGroupsPage() {
   const currentRuleGroup = groups.find(group => group.groupId === ruleDraft?.groupId) || null;
   const ruleProtocol = ruleDraft ? effectiveProtocol(ruleDraft).toLowerCase() : "";
   const usesPorts = ruleProtocol === "tcp" || ruleProtocol === "udp";
-  const usesIcmp = ["icmp", "icmpv6", "1", "58"].includes(ruleProtocol);
+  const usesIcmp = ruleProtocol === "icmp" || ruleProtocol === "icmpv6";
 
   return (
     <div className="flex w-full flex-col gap-4">
@@ -532,7 +596,7 @@ export default function SecurityGroupsPage() {
               </div>
               <div className="grid gap-1">
                 <Label htmlFor="new-sg-description">描述</Label>
-                <Input id="new-sg-description" value={newGroupDescription} maxLength={255} onChange={event => setNewGroupDescription(event.target.value)} />
+                <Input id="new-sg-description" value={newGroupDescription} maxLength={255} placeholder="必填，例如：Web 前端允許 HTTP/HTTPS" onChange={event => setNewGroupDescription(event.target.value)} />
               </div>
             </div>
             <div className="flex justify-end gap-2">
@@ -556,8 +620,8 @@ export default function SecurityGroupsPage() {
             <div className="space-y-3">
               {groups.map(group => {
                 const expanded = expandedGroupId === group.groupId;
-                const ingress = group.rules.filter(rule => rule.direction === "ingress");
-                const egress = group.rules.filter(rule => rule.direction === "egress");
+                const ingress = (group.rules ?? []).filter(rule => rule.direction === "ingress");
+                const egress = (group.rules ?? []).filter(rule => rule.direction === "egress");
                 return (
                   <section key={group.groupId} className="rounded-lg border border-divider">
                     <div className="flex flex-wrap items-center justify-between gap-3 p-3">
@@ -635,9 +699,10 @@ export default function SecurityGroupsPage() {
               <p className="text-xs text-muted">更新會以所選群組完整取代該介面目前的群組；至少保留一個。AWS 服務管理的介面僅供檢視。</p>
               {networkInterfaces.map(networkInterface => {
                 const selected = interfaceSelections[networkInterface.networkInterfaceId] || [];
-                const original = networkInterface.groups.map(group => group.id);
+                const original = (networkInterface.groups ?? []).map(group => group.id);
                 const unchanged = selected.length === original.length && selected.every(id => original.includes(id));
-                const readOnly = networkInterface.requesterManaged || networkInterface.interfaceType !== "interface";
+                // 空字串的 interfaceType 代表舊資料或未提供，視為可管理的一般介面。
+                const readOnly = networkInterface.requesterManaged || Boolean(networkInterface.interfaceType && networkInterface.interfaceType !== "interface");
                 const options = groups.filter(group => group.vpcId === networkInterface.vpcId);
                 return (
                   <div key={networkInterface.networkInterfaceId} className="rounded-lg border border-divider p-3">

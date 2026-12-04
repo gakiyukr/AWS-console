@@ -39,7 +39,7 @@ export async function POST(
   if (Number(request.headers.get("content-length") || 0) > MAX_BODY_BYTES) {
     return errorResponse(413, "請求內容過大。");
   }
-  const body = await readJsonBody(request);
+  const body = await readJsonBody(request, { maxBytes: MAX_BODY_BYTES });
   const machineId = Number(body?.machineId);
   if (!Number.isInteger(machineId) || machineId <= 0) {
     return errorResponse(400, "請指定要更換 IP 的機器。");

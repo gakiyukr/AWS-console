@@ -105,7 +105,7 @@ next-app/
   - **務必先刪除 `.open-next`**：Workers Builds 會還原上次的建置快取，在殘留產物上增量打包會產出執行時 Server Components 500 的壞 bundle。
 - 部署命令：`npx wrangler deploy`
 
-部署目標（Worker 名稱 `aws-console`、正式 D1、service binding）定義在 `wrangler.jsonc`；同名部署搭配 `keep_vars` 會保留 Worker secrets（`SESSION_SECRET`、`CREDENTIAL_ENCRYPTION_KEY`、`SETUP_TOKEN`），正式資料原樣沿用。
+部署目標（Worker 名稱 `aws-console`、正式 D1、service binding）定義在 `wrangler.jsonc`；`keep_vars` 會保留 Dashboard 上設定的非機密 vars，Worker secrets 由 Cloudflare 獨立保存、不會被同名部署刪除。正式資料原樣沿用。
 
 套用 D1 migrations（僅在 schema 變更時需要）：
 
@@ -418,8 +418,9 @@ Allow group <group> to inspect subscriptions in tenancy
   帳號（AWS／OCI）綁定代理後，該帳號的所有 API 呼叫改由代理出口
   （Workers 走 cloudflare:sockets 隧道、Node 走 agent）。
 - `/api/instances`：OCI 執行個體列表（即時 ListInstances + VNIC 豐化 + D1 別名，
-  每頁 20 台、`opc-next-page` 續頁；多區域帳號未指定 `region` 時並行合併
-  所有已訂閱 READY 區域）。`/api/instances/[id]`：單台查詢（前端電源
+  同步時跟隨 `opc-next-page` 抓取所有頁，每區上限 200 台；逐區替換 D1 快取，
+  單區失敗或超限時保留該區舊資料並回 warning。多區域帳號未指定 `region` 時
+  並行合併所有已訂閱 READY 區域）。`/api/instances/[id]`：單台查詢（前端電源
   輪詢用）與 DELETE（終止，可保留開機碟）。`/[id]/action`：`start`、`stop`、
   `force-stop`、`reboot`、`force-reboot`。`/[id]/reboot-ip`：刪除並重建臨時公網
   IP（SSE）。`/[id]/ipv6`：一鍵 IPv6 六步開通（SSE）。`/[id]/firewall`：Security
@@ -452,8 +453,10 @@ Allow group <group> to inspect subscriptions in tenancy
 - `GET /api/instances/oci-cidrs?region=`：OCI 官方公網 IP 網段清單（1 小時快取）。
 - `GET /api/boot-volumes`、`PATCH/DELETE /api/boot-volumes/:id`：引導卷列表、擴容／
   VPUs、刪除（掛載中拒絕）。
-- `GET /api/network/security-lists`、`POST/DELETE /api/network/security-lists/:id/rules`：
-  安全清單與規則 CRUD（DELETE 以 `{direction,index}` 指定）。
+- `GET/POST /api/network/security-lists`、`PATCH/DELETE /api/network/security-lists/:id`、
+  `POST/PATCH/DELETE /api/network/security-lists/:id/rules`：安全清單建立／改名／
+  刪除與規則 CRUD；PATCH／DELETE 以 `{direction, ruleKey}` 定位（缺 ruleKey 或
+  規則已在背景變更時回 400／409）。
 - `GET /api/network/vcns`、`DELETE /api/network/vcns/:id`、`DELETE /api/network/subnets/:id`。
 - `GET /api/oci-accounts/:id/tenant`：tenancy 概覽＋IAM 使用者＋訂閱區域。
 - `POST /api/oci-accounts/:id/iam/users`、`POST /api/oci-accounts/:id/iam/users/:uid/action`：
@@ -513,16 +516,19 @@ migrations 位於 `server/db/migrations`，由 `wrangler.jsonc` 的 `migrations_
   （PEM 加密）、執行個體別名表，及 operation_log 的 OCI 關聯欄位。
 - `0018_proxies.sql`：出口代理池（HTTP／HTTPS／SOCKS5，密碼加密），並為
   `aws_accounts`／`oci_accounts` 加 `proxy_id` 綁定（刪除代理時自動回直連）。
-- `0020_share_link_daily_quota.sql`：分享連結每日配額——`share_links.daily_limit`
-  欄位與 `share_link_daily_usage` 計數表（(share_link_id, day) 主鍵，day 為
-  UTC+8 日期字串）。
 - `0019_ddns_multi_domains.sql`：DDNS 改為多域名（`ddns_domains`）＋前綴綁定
   （`ddns_bindings`，`UNIQUE(domain_id, prefix)`）；舊單列設定與
   `machines.ddns_hostname` 自動遷移後移除舊表／舊欄。
-- `0023_oci_plan_type.sql`：OCI 帳號套餐識別欄位（`plan_type`，由「偵測套餐」寫入）。
+- `0020_share_link_daily_quota.sql`：分享連結每日配額——`share_links.daily_limit`
+  欄位與 `share_link_daily_usage` 計數表（(share_link_id, day) 主鍵，day 為
+  UTC+8 日期字串）。
 - `0021_oci_account_regions.sql`：OCI 帳號已訂閱區域快取表（`oci_account_regions`），
   儲存 `region` identifier 與 `region_key`（如 `FRA`），供單帳號多區域列表
   與依 OCID 反推區域使用。
+- `0022_oci_instance_cache.sql`：OCI 執行個體清單快取（region、instance_id、
+  display_name、lifecycle_state、shape、availability_domain、time_created、
+  public_ip、ipv6_address、cached_at）；同步時逐區替換。
+- `0023_oci_plan_type.sql`：OCI 帳號套餐識別欄位（`plan_type`，由「偵測套餐」寫入）。
 
 ## 已知建置注意事項
 
@@ -530,7 +536,7 @@ migrations 位於 `server/db/migrations`，由 `wrangler.jsonc` 的 `migrations_
 - **HeroUI Table 需包 `<NoSsr>`**：Table 的 SSR 在 CI 建置的 bundle 上會觸發 react-aria collections 錯誤；頁面透過 `table-lazy.ts` 轉介 namespace，並以 `no-ssr.tsx` 的掛載閘門包住。
 - **OpenNext minimal mode**：`wrangler.jsonc` 設 `NEXT_PRIVATE_MINIMAL_MODE=1`，繞過 opennextjs-cloudflare #1232 的 `getMiddlewareManifest()` 問題（本專案不用 Next middleware，守衛在 layout 實作）。
 - **生產錯誤觀測**：`src/instrumentation.ts` 的 `onRequestError` hook 會把被 Next 遮蔽的 RSC 錯誤（digest／stack）寫入 console，搭配 `wrangler.jsonc` 的 `observability.enabled` 可在 Cloudflare Dashboard 的 Workers Logs 查得。
-- **`cloudflare:sockets` 需間接 import**：`proxy.js` 以 `new Function("specifier", "return import(specifier)")` 間接取得 `cloudflare:sockets`——webpack／OpenNext esbuild／Turbopack 都會嘗試解析此自訂 scheme 而失敗，間接層讓字面路徑不存在於任何編譯產物。修改代理相關程式碼時請維持此模式，勿改回字面動態 import。
+- **`cloudflare:sockets` 的打包處理**：`proxy.js` 以字面動態 import 搭配 `webpackIgnore`／`turbopackIgnore` 讓打包器略過此自訂 scheme。若升級 OpenNext／esbuild 後出現解析錯誤，改用 `new Function("specifier", "return import(specifier)")` 間接層，確保字面路徑不存在於編譯產物。
 
 - **OCI API 呼叫日誌**：`oci-request.js` 每次簽章呼叫輸出一行
   `[OCI_CALL] {json}`（service／method／path／status／durationMs／accountId）。

@@ -31,6 +31,54 @@ export async function listInstances(ctx, options = {}) {
   };
 }
 
+/** 單一區域的逐頁收集上限：避免 OCI 異常回傳無限續頁權杖時無限迴圈。 */
+export const MAX_INSTANCE_PAGES = 10;
+
+/**
+ * 依續頁權杖逐頁收集執行個體（可注入 fetchPage 以便測試與重用）。
+ * fetchPage(page) 需回傳 { items, nextPage }；nextPage 為空即結束。
+ * 達到 maxPages 頁仍有續頁權杖時，回傳 truncated: true 供呼叫端決定是否捨棄本次結果。
+ * @param {(page: string | null) => Promise<{ items?: Array<any>, nextPage?: string | null }>} fetchPage
+ * @param {{ maxPages?: number }} [options]
+ * @returns {Promise<{ items: Array<any>, pages: number, truncated: boolean }>}
+ */
+export async function collectInstancesPages(fetchPage, options = {}) {
+  const maxPages = Number.isInteger(options.maxPages) && options.maxPages > 0
+    ? options.maxPages
+    : MAX_INSTANCE_PAGES;
+  const items = [];
+  let page = null;
+  let pages = 0;
+  let truncated = false;
+  for (;;) {
+    const result = await fetchPage(page);
+    pages += 1;
+    if (Array.isArray(result?.items)) items.push(...result.items);
+    const nextPage = result?.nextPage || null;
+    if (!nextPage) break;
+    if (pages >= maxPages) {
+      truncated = true;
+      break;
+    }
+    page = nextPage;
+  }
+  return { items, pages, truncated };
+}
+
+/**
+ * 列出區域內全部執行個體（跟隨 opc-next-page）；listInstances 維持單頁 primitive。
+ * @param {{ account: object, privateKeyPem: string }} ctx
+ * @param {{ compartmentOcid?: string, maxPages?: number }} [options]
+ * @returns {Promise<{ items: Array<any>, pages: number, truncated: boolean }>}
+ */
+export async function listAllInstances(ctx, options = {}) {
+  const { maxPages, ...rest } = options;
+  return collectInstancesPages(
+    page => listInstances(ctx, { ...rest, page }),
+    { maxPages },
+  );
+}
+
 /** 取得單一執行個體；不存在時 OCI 回 404 → OciApiError。 */
 export async function getInstance(ctx, instanceId) {
   return ociRequestJson({

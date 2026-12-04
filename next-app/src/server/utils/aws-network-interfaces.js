@@ -70,6 +70,10 @@ export async function replaceNetworkInterfaceGroups(ec2, region, networkInterfac
   const [networkInterface] = await describeNetworkInterfaces(ec2, region, { "NetworkInterfaceId.1": networkInterfaceId });
   if (!networkInterface) throw new NetworkInterfaceInputError("找不到指定的網路介面。");
   if (networkInterface.requesterManaged) throw new NetworkInterfaceInputError("AWS 服務管理的網路介面不可修改安全群組。");
+  // 非 "interface" 類型（如 nat_gateway、vpc_endpoint）由 AWS 服務管理，無法修改群組；空值視為一般介面。
+  if (networkInterface.interfaceType && networkInterface.interfaceType !== "interface") {
+    throw new NetworkInterfaceInputError("AWS 服務管理的網路介面不可修改安全群組。");
+  }
 
   const groupParams = Object.fromEntries(groupIds.map((groupId, index) => [`GroupId.${index + 1}`, groupId]));
   const groupsXml = await ec2Query(region, ec2, "DescribeSecurityGroups", groupParams);

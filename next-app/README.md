@@ -24,7 +24,8 @@
   新增機器表單（`/ec2/new`、`/lightsail/new`），首頁 `/` 轉址到 `/ec2`。
   機器以 `machines.platform`（ec2 / lightsail）區分，狀態查詢與電源操作
   依平台分流（Lightsail 走 GetInstances／StartInstance／StopInstance／
-  RebootInstance／DeleteInstance）；Lightsail 不支援「更換公網 IP」。
+  RebootInstance／DeleteInstance）；Lightsail 更換公網 IP 走動態 IP stop→start
+  或 Static IP 釋放重配，會短暫中斷服務。
 - AWS EC2 防火牆（`/security-groups`）：依帳號、Region、VPC 管理 Security Groups，
   支援群組建立／刪除與入站／出站規則 CRUD（IPv4／IPv6 CIDR、Managed Prefix List、
   Security Group 參照）；可檢視並替換既有 ENI 的群組集合。
@@ -296,7 +297,10 @@ AWS Security Group 管理另需下列 EC2 權限：
 }
 ```
 
-Lightsail 的一鍵開通另需 `lightsail:SetIpAddressType` 與 `lightsail:GetInstance`。
+Lightsail 的一鍵開通另需 `lightsail:SetIpAddressType` 與 `lightsail:GetInstance`；
+更換 IP 另需 `lightsail:StopInstance`、`lightsail:StartInstance`、
+`lightsail:GetStaticIp`、`lightsail:DetachStaticIp`、`lightsail:ReleaseStaticIp`、
+`lightsail:AllocateStaticIp`、`lightsail:AttachStaticIp`。
 
 ### Oracle Cloud IAM 政策建議
 
@@ -375,7 +379,8 @@ Allow group <group> to inspect subscriptions in tenancy
   `reboot` 不會更換公網 IP；`terminate` 為不可逆操作，成功後
   執行個體被永久刪除並同步移除清單記錄。
 - `/api/machines/:id/reboot-ip`：連續執行 stop → 等待 stopped → start，
-  藉此更換公網 IP。Lightsail 機器回 400（不支援此機制）。
+  藉此更換公網 IP。Lightsail 走 `rotateLightsailPublicIp`：動態 IP stop→start、
+  Static IP 釋放重配；`includeIpv6` 以 `SetIpAddressType` 切換。
 - `/api/machines/:id/ipv6`：為既有機器開通 IPv6（完整開通）。EC2 依序確保
   VPC `/56`、子網 `/64`、Internet Gateway 的 `::/0` 路由與安全群組 `::/0` 規則，
   再指派位址並重開機一次（約 1 分鐘，不更換 IPv4 公網 IP）；Lightsail 走

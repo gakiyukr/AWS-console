@@ -80,7 +80,9 @@ export function MachineTable({
   onRefresh,
   actions,
 }: MachineTableProps) {
-  const showRebootIp = platform === "ec2";
+  // 後端 /api/machines/:id/reboot-ip 已同時支援 EC2 與 Lightsail；
+  // Lightsail 由 rotateLightsailPublicIp 處理動態 IP 與 Static IP 重配。
+  const showRebootIp = platform === "ec2" || platform === "lightsail";
 
   if (loading) {
     return (

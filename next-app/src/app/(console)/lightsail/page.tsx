@@ -1,7 +1,8 @@
 'use client'
 
 // Lightsail 機器總覽：D1 清單 × GetInstances 即時狀態。
-// Lightsail 沒有「更換公網 IP」（stop→start 不換 IP），該動作在表格中隱藏；
+// 換 IP 由後端 rotateLightsailPublicIp 處理：動態 IP 走 stop→start，Static IP
+// 走 Detach→Release→Allocate→Attach；兩種都會短暫中斷服務。
 // 新增機器可從既有執行個體挑選，或前往「新增 Lightsail」部署一台新機。
 import Link from "next/link";
 import { useState } from "react";
@@ -301,6 +302,33 @@ export default function LightsailOverviewPage() {
         onConfirm={dialogs.terminate.confirm}
       >
         確定要刪除 <MachineName machine={dialogs.terminate.target} /> 嗎？Lightsail 執行個體將被永久刪除，此操作無法復原。
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={dialogs.rebootIp.open}
+        onOpenChange={dialogs.rebootIp.setOpen}
+        title="確認更換公網 IP"
+        confirmLabel="更換 IP"
+        pending={dialogs.rebootIp.pending}
+        onConfirm={dialogs.rebootIp.confirm}
+      >
+        確定要更換 <MachineName machine={dialogs.rebootIp.target} /> 的公網 IP 嗎？此操作將：
+        <br />
+        • 停止並重新啟動執行個體（中斷 SSH 連線）
+        <br />
+        • 動態 IP 會重新配置；綁定 Static IP 時會釋放並重配
+        <br />
+        • 勾選 IPv6 時會切換位址類型以開通／更換 IPv6
+        <div className="mt-3 flex items-center gap-2">
+          <input
+            id="lightsail-reboot-ip-include-ipv6"
+            type="checkbox"
+            className="h-4 w-4"
+            checked={dialogs.rebootIp.includeIpv6}
+            onChange={event => dialogs.rebootIp.setIncludeIpv6(event.target.checked)}
+          />
+          <label htmlFor="lightsail-reboot-ip-include-ipv6" className="text-sm">同時開通／更換 IPv6 位址</label>
+        </div>
       </ConfirmDialog>
 
       <ConfirmDialog

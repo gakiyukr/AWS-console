@@ -135,9 +135,9 @@ function quotaDelay(ms) {
 }
 
 /** 輪詢執行個體狀態（stop/start 後等待）。 */
-async function pollInstanceState(env, region, instanceName, targetStates, maxAttempts = 40) {
+async function pollInstanceState(env, region, instanceName, targetStates, { maxAttempts = 40, pollIntervalMs = 3_000 } = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    await quotaDelay(3_000);
+    await quotaDelay(pollIntervalMs);
     const response = await lightsailQuery(region, env, "GetInstance", { instanceName });
     const state = String(response?.instance?.state?.name || "");
     if (targetStates.includes(state)) {
@@ -148,6 +148,24 @@ async function pollInstanceState(env, region, instanceName, targetStates, maxAtt
     }
   }
   throw new AwsRequestError(`等待執行個體狀態逾時（已嘗試 ${maxAttempts} 次）。`, 504);
+}
+
+/**
+ * 列出 region 內所有 Static IP，找出已附加到指定執行個體者。
+ * Lightsail 允許自訂 Static IP 名稱，不能依賴 `<name>-static-ip` 命名慣例；
+ * GetStaticIps 可能分頁，逐頁比對 attachedTo。
+ */
+async function findAttachedStaticIp(env, region, instanceName) {
+  let pageToken = "";
+  for (let page = 0; page < 20; page += 1) {
+    const response = await lightsailQuery(region, env, "GetStaticIps", pageToken ? { pageToken } : {});
+    const staticIps = Array.isArray(response?.staticIps) ? response.staticIps : [];
+    const match = staticIps.find(item => item?.attachedTo === instanceName);
+    if (match) return match;
+    pageToken = String(response?.nextPageToken || "");
+    if (!pageToken) break;
+  }
+  return null;
 }
 
 /**
@@ -164,24 +182,23 @@ async function pollInstanceState(env, region, instanceName, targetStates, maxAtt
  * @returns {Promise<{ previousIp: string, newIp: string, method: "static-reassign"|"stop-start",
  *   ipv6Rotated: boolean, ipv6Note?: string }>}
  */
-export async function rotateLightsailPublicIp(env, machine, { includeIpv6 = false, onProgress } = {}) {
+export async function rotateLightsailPublicIp(env, machine, { includeIpv6 = false, onProgress, pollIntervalMs = 3_000 } = {}) {
   const { region, instanceId: instanceName } = machine;
 
-  // 判斷是否綁定 Static IP（部署時命名為 <name>-static-ip；亦可能被使用者改名，
-  // 故先以 GetStaticIp 探測部署慣用名，找不到則視為使用動態 IP）
+  // 判斷是否綁定 Static IP：列出 region 內所有 Static IP，依 attachedTo 比對；
+  // 不依賴部署時的命名慣例，使用者自訂名稱也能正確辨識。
   let staticIpName = "";
   let hasStatic = false;
   let previousIp = "";
   try {
-    const probe = await lightsailQuery(region, env, "GetStaticIp", { staticIpName: `${instanceName}-static-ip` });
-    const staticIp = probe?.staticIp;
-    if (staticIp?.attachedTo === instanceName) {
+    const staticIp = await findAttachedStaticIp(env, region, instanceName);
+    if (staticIp) {
       hasStatic = true;
       staticIpName = String(staticIp.name || "");
       previousIp = String(staticIp.ipAddress || "");
     }
   } catch {
-    // NotFound（無此名稱的靜態 IP）→ 使用動態 IP
+    // 查詢 Static IP 失敗（例如權限不足）時退回動態 IP 流程。
   }
   if (!previousIp) {
     const response = await lightsailQuery(region, env, "GetInstance", { instanceName });
@@ -200,7 +217,7 @@ export async function rotateLightsailPublicIp(env, machine, { includeIpv6 = fals
     await lightsailQuery(region, env, "AttachStaticIp", { staticIpName, instanceName });
     // 等待附加生效
     for (let attempt = 0; attempt < 10; attempt += 1) {
-      await quotaDelay(2_000);
+      await quotaDelay(pollIntervalMs);
       const probe = await lightsailQuery(region, env, "GetStaticIp", { staticIpName });
       const ip = String(probe?.staticIp?.ipAddress || "");
       if (ip && ip !== previousIp) {
@@ -217,10 +234,10 @@ export async function rotateLightsailPublicIp(env, machine, { includeIpv6 = fals
     // 動態 IP：stop → 等 stopped → start → 等 running（公網 IP 釋放後重配）
     onProgress?.({ stage: "delete", message: "停止執行個體（釋放動態公網 IP）…" });
     await lightsailQuery(region, env, "StopInstance", { instanceName });
-    await pollInstanceState(env, region, instanceName, ["stopped"]);
+    await pollInstanceState(env, region, instanceName, ["stopped"], { pollIntervalMs });
     onProgress?.({ stage: "create", message: "啟動執行個體（配置新公網 IP）…" });
     await lightsailQuery(region, env, "StartInstance", { instanceName });
-    await pollInstanceState(env, region, instanceName, ["running"]);
+    await pollInstanceState(env, region, instanceName, ["running"], { pollIntervalMs });
     const response = await lightsailQuery(region, env, "GetInstance", { instanceName });
     newIp = String(response?.instance?.publicIpAddress || "");
     method = "stop-start";
